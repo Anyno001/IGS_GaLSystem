@@ -7,6 +7,7 @@ import { createOriginStore } from './origin-store.js';
 import { createPointsStore } from './points-store.js';
 import { createAttributeIntent } from '../../storage/attribute-intent.js';
 import { createAttributeStore } from '../../scene/stats/attribute-store.js';
+import { createAttributeBaseStore } from '../../scene/stats/attribute-base-store.js';
 import { createAttributeAccess } from '../../scene/stats/attribute-access.js';
 import { sheetBasesOf, sheetDropsOf } from '../../scene/stats/stat-persist.js';
 
@@ -31,7 +32,7 @@ const hasAnyIgsSheetRows = (data) => {
         && Array.isArray(sheet.content) && sheet.content.length > 1);
 };
 
-export function createIgsChatStore({ api, chatId, chat = () => [], userName = () => '', sourceFilter = () => undefined, evidence, storage, cellMax, onAttributesConfirmed, onAttributesPending }) {
+export function createIgsChatStore({ api, chatId, chat = () => [], userName = () => '', sourceFilter = () => undefined, evidence, storage, cellMax, chatMetadata = () => null, onAttributesConfirmed }) {
     let owner = null, generation = 0, disposed = false, tail = Promise.resolve();
     const serial = task => {
         const run = tail.then(task, task);
@@ -62,10 +63,12 @@ export function createIgsChatStore({ api, chatId, chat = () => [], userName = ()
         held.readiness = createTableReadiness({ client, chatId: id, generation, serial, isCurrent: valid });
         let confirmedLayout = null;
         let everConfirmedV2 = false;
+        let markedLayoutCache = null;
         // 宿主切聊天、重载数据库（清空为 {}），或角色卡首楼强行覆盖数据库模板与数据（清掉全部 IGS 表）时，
         // 释放旧内存锁存，避免后续读取被永久锁死在 igs-layout-conflict。
         const onHostTableUpdated = (data) => {
             if (!valid()) return;
+            markedLayoutCache = null;
             if (data && typeof data === 'object' && !Array.isArray(data)) {
                 const writingAny = legacy.isWriting() || modern.isWriting() || marker.isWriting();
                 if (Object.keys(data).length === 0 || (!writingAny && !hasAnyIgsSheetRows(data))) {
@@ -78,17 +81,26 @@ export function createIgsChatStore({ api, chatId, chat = () => [], userName = ()
                 subscriptions.add(() => client.unregisterCallback(onHostTableUpdated));
             }
         } catch { /* 无回调宿主走 not-ready / cleanEmpty 路径重置 */ }
+        const decodeCached = (kind, sheet, specs) => client.decodeKind(kind, sheet, specs);
+        const readProof = () => {
+            try { return evidence(id); } catch { return { ok: false, reason: 'igs-legacy-evidence-read-failed' }; }
+        };
         function layout(recoveryRecords = []) {
             if (!valid()) return stale();
             const loaded = client.readSheets();
             if (!valid()) return stale();
             if (!loaded.ok) {
+                markedLayoutCache = null;
                 if (loaded.reason === 'not-ready') confirmedLayout = null;
                 return stateOf(loaded);
             }
-            let proof;
-            try { proof = evidence(id); } catch { proof = { ok: false, reason: 'igs-legacy-evidence-read-failed' }; }
-            const result = resolveIgsLayout(loaded.sheets, proof, { recoveryRecords, cellMax });
+            const ver = client.version();
+            if (Array.isArray(recoveryRecords) && recoveryRecords.length === 0
+                && markedLayoutCache && markedLayoutCache.version === ver && markedLayoutCache.sheets === loaded.sheets
+                && confirmedLayout === 'v2') {
+                return markedLayoutCache.result;
+            }
+            const result = resolveIgsLayout(loaded.sheets, readProof, { recoveryRecords, cellMax, decode: decodeCached });
             if (!result.ok) return result;
             const writingAny = legacy.isWriting() || modern.isWriting() || marker.isWriting();
             // 若当前所有 IGS 新旧表均无数据行、无布局标记且非写入中：
@@ -100,11 +112,13 @@ export function createIgsChatStore({ api, chatId, chat = () => [], userName = ()
             const wipedV2 = (confirmedLayout === 'v2' || everConfirmedV2) && !result.marked && !result.hasRecords && !result.markerPending;
             if (wipedV2 && (!confirmedLayout || !writingAny)) {
                 confirmedLayout = null;
+                markedLayoutCache = null;
                 return { ok: true, status: 'ready', layout: 'v2', marked: false, markerPending: false,
                     hasRecords: false, hasEvidence: Boolean(result.hasEvidence), id: IGS_LAYOUT_ID };
             }
             if (confirmedLayout && cleanEmpty && !writingAny) {
                 confirmedLayout = null;
+                markedLayoutCache = null;
             }
             if (confirmedLayout && (result.layout !== confirmedLayout || (confirmedLayout === 'v2' && !result.marked))) {
                 return { ok: false, status: 'failed', reason: 'igs-layout-conflict' };
@@ -112,6 +126,9 @@ export function createIgsChatStore({ api, chatId, chat = () => [], userName = ()
             if ((result.layout === 'legacy' && result.hasRecords) || result.marked) {
                 confirmedLayout = result.layout;
                 if (result.layout === 'v2') everConfirmedV2 = true;
+            }
+            if (result.marked && confirmedLayout === 'v2' && recoveryRecords.length === 0) {
+                markedLayoutCache = { version: ver, sheets: loaded.sheets, result };
             }
             return result;
         }
@@ -285,8 +302,10 @@ export function createIgsChatStore({ api, chatId, chat = () => [], userName = ()
         const combatTables = tables(['profile', 'ledger', 'attribute']);
         held.stats = tables(['stats']);
         function readCharacters(options) {
-            const raw = combatTables.read(options);
-            if (!raw.ok || !Array.isArray(raw.attribute)) return raw;
+            const read = combatTables.read(options);
+            if (!read.ok || !Array.isArray(read.attribute)) return read;
+            const raw = held.attributeStore.merge(read);
+            if (!raw.ok) return raw;
             const log = held.stats.read();
             if (!log.ok) return log;
             if (log.diagnostics.length) return { ok: false, reason: 'stats-sheet-log-invalid', diagnostics: log.diagnostics };
@@ -313,11 +332,14 @@ export function createIgsChatStore({ api, chatId, chat = () => [], userName = ()
             ensure: options => held.stats.ensure(options),
             append: (records, options) => held.stats.append('stats', records, options),
             matchesIncomplete: record => held.stats.matchesIncomplete('stats', record),
+            noteGenerationEnded: options => client.noteGenerationEnded(options),
+            clearGenerationHandoff: () => client.clearGenerationHandoff(),
         };
         held.attributes = tables(['attribute']);
-        held.attributeStore = createAttributeStore({ tables: held.attributes, chatId: id,
+        held.attributeStore = createAttributeStore({ tables: held.attributes,
+            base: createAttributeBaseStore({ metadata: chatMetadata, isCurrent: valid }),
             journal: createAttributeIntent(storage, id), isCurrent: valid,
-            onConfirmed: () => onAttributesConfirmed?.(held), onPending: () => onAttributesPending?.(held) });
+            onConfirmed: () => onAttributesConfirmed?.(held) });
         held.attributeAccess = createAttributeAccess({ store: held.attributeStore, read: readAttributesSnapshot,
             ensure: options => held.attributes.ensure(options),
             inventory: held.inventory, client, chat, userName, sourceFilter, chatId: id });

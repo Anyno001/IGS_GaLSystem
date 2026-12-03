@@ -8,6 +8,7 @@ import { normalizeChatShowSettings, resolveChatShowGrammar, resolveChatShowPromp
 import { enabledFxTagKinds, FX_PROMPT_KEYS, normalizeFxPromptsSettings } from './fx-settings.js';
 import { forumAnkePromptText, forumPrevPromptText, forumPromptFor, forumRegistered } from './forum-reader-lines.js';
 import { normalizeForumReaderSettings } from './forum-reader-settings.js';
+import { commPromptText } from './comm-reader-lines.js';
 import { stickerPromptBlock } from '../../stickers/sticker-prompt.js';
 import { enabledDailyFxKinds } from './fx-daily-model.js';
 import { danmakuGrammarBlocks, liveDetailedBlock, resolveDanmakuPromptRule } from './danmaku-prompt.js';
@@ -25,7 +26,7 @@ export const DEPTH0_REMINDER = '本轮按系统说明中的igs标签语法输出
 // 通用规则只写一次，各功能块只写类型行。
 export const GRAMMAR_HEADER = `[igs标签语法]
 以下igs标签是附加在正文上的元数据，供前端渲染读取；正文的文风、叙事密度和段落节奏完全照其他指令，读者略去全部标签后，剩余正文仍是一篇完整的文章。
-通用规则：每条标签独占一行、用方括号包裹，放在它作用的正文之前；参数用|分隔，字段内不换行、不含|或]；成对标签必须闭合；只用下面列出的类型，不发明新标签；瞬时标签（单条的演出、日常、物品、亲密标签）只在关键时刻用，每层合计不超过3个，不要每层都用。`;
+通用规则：每条标签独占一行、用方括号包裹，放在它作用的正文之前；参数用|分隔，字段内不换行、不含|或]；成对标签必须闭合；只用下面列出的类型，不发明新标签；瞬时标签（单条的演出、日常、物品、亲密标签）只在关键时刻用，每轮合计不超过 3 个，不要每轮都用。`;
 
 // 精简行把 igs-fx: 前缀（带横杠）写全：只在表头写一次时 AI 常漏成 igscall 之类，既不渲染也漏进正文。
 // 按 … 与 ' / ' 切出各标签片段分别包方括号；说明（首个全角冒号及其后）原样保留。
@@ -94,6 +95,11 @@ export function collectGrammarBlocks(readerSettings, { ancient: era = false } = 
         blocks.push({ key: 'forum', full: [forumPromptFor(forum, rs._forum, registered), prev, quoted, ankeText].filter(Boolean).join('\n'), index: '论坛体 igs-forum' });
     } else if (ankeText) {
         blocks.push({ key: 'forum', full: [quoted, ankeText].filter(Boolean).join('\n'), index: '论坛安价 igs-anke' });
+    }
+    // 通讯模式：开着且提示词开关没关时每轮都发；用户改写的提示词不折叠成索引。
+    const comm = plain(rs.commReader);
+    if (comm.on === true && comm.prompt !== false) {
+        blocks.push({ key: 'comm', full: commPromptText(comm), index: '通讯模式 igs-comm-*' });
     }
     // 内置表情包：线上聊天或论坛开着、且表情包开关开着才发（清单只写一次）。
     const stickerText = stickerPromptBlock(rs, { ancient });
@@ -198,8 +204,6 @@ function buildExample({ sceneRule, moodWord, fxKinds, itemOn }) {
     if (sceneRule) {
         lines.push('[igs-scene:教室|傍晚|晴天]');
         lines.push(`[igs-char:林小雨|${moodWord || '害羞'}|校服|这个……给你。]`);
-        lines.push('回到家换上睡衣：[igs-char:林小雨|平和|睡衣|我回来了。]');
-        lines.push('去宴会，没有能对上的衣服，新起短名：[igs-char:林小雨|喜悦|晚礼服|到了。]');
     }
     if (fxKinds.includes('sfx')) lines.push('[igs-fx:sfx|砰]');
     else if (itemOn) lines.push('[igs-fx:item|获得|黄铜钥匙|刻着校徽的旧钥匙]');

@@ -1,10 +1,10 @@
 import { FICTION_FRAME, CG_COMPOSITION_GUIDE, TAG_WRITING_RULES, SOFT_MODE_NOTE } from './prompt-kit.js';
+import { SOURCE_RULE } from '../prompt-tasks/common.js';
 import { CG_TASK, CG_TEMPLATE } from '../prompt-tasks/cg.js';
 
-// 普通内置 CG 的兼容入口复用同一任务协议，避免混入立绘或一致性字段。
+// 普通内置 CG 的兼容入口复用同一任务协议，不拼接旧版纯 tag 构图规则，避免与自然语言模板冲突。
 export const CG_TEMPLATE_PLANNER_SYSTEM = [
-    ...FICTION_FRAME, CG_TASK, CG_TEMPLATE,
-    ...CG_COMPOSITION_GUIDE,
+    ...FICTION_FRAME, SOURCE_RULE, CG_TASK, CG_TEMPLATE,
 ].join('\n');
 
 // 两条 CG 写词链消费同一份约束；发送端不再追加这些语义正文。
@@ -97,7 +97,7 @@ export function formatTodayOutfitBlock(entries) {
 
 // characterDna：[{ name, identity, defaultAppearance }]，由调用方按别名归约后提供；为空时输出与旧版一致。
 // outfits：[{ name, segments: [{ from, outfit, prompt, reset }] }]，这一楼的穿着，只作参考。
-export function buildPlannerUserPrompt({ numberedText, scenes, characters, previousText, want, exact, isNsfw, characterDna = [], outfits = [], frame = '' }) {
+export function buildPlannerUserPrompt({ numberedText, scenes, characters, previousText, want, exact, isNsfw, characterDna = [], outfits = [], frame = '', extra = '' }) {
     const lastScene = scenes && scenes.length ? scenes[scenes.length - 1] : null;
     const flat = flatPrompt;
     const dnaLines = (Array.isArray(characterDna) ? characterDna : [])
@@ -123,6 +123,7 @@ export function buildPlannerUserPrompt({ numberedText, scenes, characters, previ
         previousText ? `【前文摘要】\n${previousText}` : '',
         `【本楼正文（已编号）】\n${numberedText}`,
         `【要求】${countLine}${isNsfw ? '本楼为 NSFW 场景，请选择最具代表性的画面。' : ''}`,
+        extra,
         '请直接按输出格式给出字段。',
     ].filter(Boolean).join('\n\n');
 }

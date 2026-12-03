@@ -1,5 +1,6 @@
 import { handleTtsVoiceLibraryAction } from './tts-voice-library-actions.js';
 import { isMatteUnlocked } from '../../media/matte-unlock.js';
+import { isPopupBridgeOn, setPopupBridge } from '../../media/popup-bridge-unlock.js';
 import { BUILD_CUSTOM_MAX, BUILD_PICK_SLOTS, normalizeBuild, pickCandidates, validCustomSkillName } from '../../scene/stats/stat-build.js';
 import { BASE_ATTRIBUTES } from '../../scene/stats/stat-state.js';
 
@@ -35,7 +36,7 @@ import { characterPromptRecovery } from '../../generated-images/illustration/cha
 import { getNextSettingsTheme, normalizeSettingsTheme } from './settings-theme.js';
 import { DEFAULT_MOOD_GROUPS, MOOD_PRESET, moodPresetEntry, moodTierLabels, normalizeMoodGroups, resolvePresetGroup } from '../../scene/mood-groups.js';
 import { collectAssetZipEntries } from '../../scene/asset-zip.js';
-import { assetOwnerKey, draftAssetLibrary, draftEffectiveAssets, effectiveSceneAssets, ensureCardLibrary, libraryHasContent, moveLibraryEntry, rememberAssetScope, resolveAssetScope } from '../../scene/asset-scope.js';
+import { adoptCardLibrary, orphanCardKeys, assetOwnerKey, draftAssetLibrary, draftEffectiveAssets, effectiveSceneAssets, ensureCardLibrary, libraryHasContent, moveLibraryEntry, rememberAssetScope, resolveAssetScope } from '../../scene/asset-scope.js';
 import { mergeLabelGroups, parseCharacterCardPack, parsePresetArchive, parseSettingsArchive, spriteEntriesForNames } from '../../scene/card-pack.js';
 import { getSillyTavernContext } from '../../host/tavern-helper-adapter.js';
 import { collectPromptContext } from '../../host/prompt-context.js';
@@ -377,7 +378,7 @@ function settingsProgressHost(globalObj) {
 
 // 进度条写明在画谁：写词和出图分开说，一批多张带上第几张。
 function expressionProgressText(who, event) {
-    if (event && event.phase === 'dna') return `副 API 补齐 DNA：${who}${event.message ? ` · ${event.message}` : ''}`;
+    if (event && event.phase === 'dna') return `备用模型补齐外貌设定：${who}${event.message ? ` · ${event.message}` : ''}`;
     if (event && event.phase === 'write') return `写提示词：${who}`;
     const total = Number(event && event.total) || 0;
     if (total > 1) return `生图中：${who}·${event.mood || ''} ${Number(event.done) || 0}/${total}`;
@@ -915,8 +916,8 @@ const RISKY_ACTIONS = [
     ['scene-remove-time:', (a) => { const [scene, time] = segs(a, 'scene-remove-time:'); return `删除「${scene}」的时间「${time}」？其下的天气背景将一并删除。`; }],
     ['scene-remove-weather:', (a) => { const [scene, time, weather] = segs(a, 'scene-remove-weather:'); return `删除「${scene}·${time}」的天气「${weather}」？`; }],
     ['scene-remove-char:', (a) => `删除角色「${segs(a, 'scene-remove-char:')[0]}」？立绘、别名将一并删除。`],
-    ['scene-remove-mood:', (a) => { const [name, mood] = segs(a, 'scene-remove-mood:'); return `删除「${name}」的「${mood}」立绘格？`; }],
-    ['scene-remove-outfit-mood:', (a) => { const [name, outfit, mood] = segs(a, 'scene-remove-outfit-mood:'); return `删除「${name}」「${outfit}」的「${mood}」立绘格？`; }],
+    ['scene-remove-mood:', (a) => { const [name, mood] = segs(a, 'scene-remove-mood:'); return `删除「${name}」的「${mood}」表情立绘？`; }],
+    ['scene-remove-outfit-mood:', (a) => { const [name, outfit, mood] = segs(a, 'scene-remove-outfit-mood:'); return `删除「${name}」「${outfit}」的「${mood}」表情立绘？`; }],
     ['scene-remove-outfit:', (a) => { const [name, outfit] = segs(a, 'scene-remove-outfit:'); return `删除「${name}」的服装「${outfit}」？这套服装的立绘、头像将一并删除。`; }],
     ['scene-clear-outfit-avatar:', () => '清除这套服装的头像？'],
     ['status-avatar-clear:', (a) => `清除「${segs(a, 'status-avatar-clear:')[0]}」的状态栏头像？`],
@@ -932,12 +933,13 @@ const RISKY_ACTIONS = [
     ['feed-storm-prompt-reset', () => '舆论风暴的写法恢复默认？当前修改过的内容将被覆盖。'],
     ['forum-prompt-reset', () => '论坛提示词恢复默认？当前修改过的内容将被覆盖。'],
     ['forum-anke-prompt-reset', () => '安科提示词恢复默认？当前修改过的内容将被覆盖。'],
+    ['comm-prompt-reset', () => '通讯提示词恢复默认？当前修改过的内容将被覆盖。'],
     ['live-platform-prompt-reset', () => '直播平台栏的写法恢复默认？当前修改过的内容将被覆盖。'],
     ['remove-virtual-regex:', () => '删除这条正文格式化规则？'],
     ['image-log-clear', () => '清空生图日志？'],
     ['llm-log-clear', () => '清空备用模型日志？'],
     ['image-prompt-capture-clear', () => '清空提示词捕获记录？'],
-    ['purge-asset-cache', () => '清素材缓存？浏览器里缓存的图片与设置页缩略图都会清空；酒馆上的原图还在，下次查看会重新读取。'],
+    ['purge-asset-cache', () => '清理素材缓存？浏览器里缓存的图片与设置页缩略图都会清空；酒馆上的原图仍在，下次查看时会重新读取。'],
     ['image-cache-clear', () => '清空浏览器里缓存的图片？酒馆上的原图还在，下次查看会重新下载。'],
     ['mood-review-clear', () => '清空待确认的情绪词？'],
     ['reset-virtual-regex', () => '正文格式化恢复默认？当前的查找与替换内容将被覆盖。'],
@@ -1042,7 +1044,7 @@ export async function handleSettingsAction(action, ctx) {
         if (!moods.length) return rerenderSettings();
         const preview = moods.slice(0, 5).map((mood) => `「${mood}」`).join('') + (moods.length > 5 ? ` 等${moods.length}格` : '');
         const owner = cur.outfit ? `「${cur.char}」「${cur.outfit}」` : `「${cur.char}」`;
-        if (typeof dialogs.confirm === 'function' && !(await dialogs.confirm(`删除${owner}的${preview}立绘格？`))) return rerenderSettings();
+        if (typeof dialogs.confirm === 'function' && !(await dialogs.confirm(`删除${owner}的${preview}表情立绘？`))) return rerenderSettings();
         const quiet = { ...ctx, dialogs: { ...dialogs, confirm: async () => true } };
         const c = encodeURIComponent(cur.char);
         for (const mood of moods) {
@@ -1162,6 +1164,35 @@ export async function handleSettingsAction(action, ctx) {
     }
 
     // 主界面写在角色卡上的对话框皮肤：清掉后这张卡回到全局「对话框风格」。
+    // 角色卡改名后素材还在旧名字下：列出没有对应现有角色卡的旧名字，选一个并进当前卡。
+    if (normalizedAction === 'asset-card-adopt') {
+        const cardKey = String(settingsState.asyncState.assetScopeKey || '');
+        if (!cardKey) return rerenderSettings();
+        const root = settingsState.draft.bridge.sceneAssets = settingsState.draft.bridge.sceneAssets || {};
+        const keys = orphanCardKeys(root, getSillyTavernContext(options.global || globalThis));
+        const cardLabel = settingsState.asyncState.assetScopeLabel || '当前角色卡';
+        if (!keys.length) {
+            pageAlert(dialogs, options.global || globalThis, '没有找到可迁移的旧名字：存储里没有不属于任何现有角色卡的素材。');
+            return rerenderSettings();
+        }
+        let from = keys[0];
+        if (keys.length > 1 && typeof dialogs.choose === 'function') {
+            from = await dialogs.choose('选择旧名字', keys.map((key) => ({ value: key, label: key.slice(5), note: '' })), keys[0], { dropdown: true, okLabel: '下一步' });
+            if (from == null || !keys.includes(from)) return rerenderSettings();
+        }
+        if (!await dialogs.confirm(`把旧名字「${from.slice(5)}」下的素材并进「${cardLabel}」？同名条目以「${cardLabel}」现有的为准，旧名字下的记录随后删除。`, { okLabel: '迁移' })) return rerenderSettings();
+        if (!adoptCardLibrary(root, from, cardKey)) return rerenderSettings();
+        const persisted = persistSettingsDraft();
+        if (persisted.ok === false) return persisted;
+        return rerenderSettings();
+    }
+
+    if (normalizedAction === 'popup-bridge-off') {
+        const hostGlobal = options.global || globalThis;
+        setPopupBridge(!isPopupBridgeOn(hostGlobal), hostGlobal);
+        return rerenderSettings();
+    }
+
     if (normalizedAction === 'card-dialog-skin-clear') {
         if (settingsState.asyncState && settingsState.asyncState.assetScopeKey) delete draftAssetLibrary(settingsState).dialogSkin;
         return rerenderSettings();
@@ -1733,9 +1764,9 @@ export async function handleSettingsAction(action, ctx) {
         if (imageId && service && typeof service.saveImagePrompt === 'function') {
             let saved;
             try { saved = await service.saveImagePrompt(imageId, next, prompt.revision); }
-            catch (error) { saved = { ok: false, error: '提示词没存上。' }; }
+            catch (error) { saved = { ok: false, error: '提示词保存失败。' }; }
             if (!saved || !saved.ok) {
-                return generatedOperationFailure(dialogs, globalObj, (saved && saved.error) || '提示词没存上。', 'expression-prompt-save-failed');
+                return generatedOperationFailure(dialogs, globalObj, (saved && saved.error) || '提示词保存失败。', 'expression-prompt-save-failed');
             }
         } else {
             const noted = setGeneratedExpressionNote(library, expressionNoteKey(name, outfitName), mood, {
@@ -1745,7 +1776,7 @@ export async function handleSettingsAction(action, ctx) {
                 error: (note && note.error) || '',
                 caption: next.caption,
             });
-            if (!noted.ok) return generatedOperationFailure(dialogs, globalObj, '提示词没存上。', 'expression-prompt-save-failed');
+            if (!noted.ok) return generatedOperationFailure(dialogs, globalObj, '提示词保存失败。', 'expression-prompt-save-failed');
             sceneAssets.generated = noted.library;
             const persisted = persistGeneratedLibrary(persistSettingsDraft);
             if (operationFailed(persisted)) return persisted;
@@ -1849,7 +1880,7 @@ export async function handleSettingsAction(action, ctx) {
         }
         showGeneratedNotice(globalObj, failed.length
             ? `「${sceneName}」画好${done.length}张，${failed.length}张失败：${failed[0].error}`
-            : `「${sceneName}」的时间/天气差分已更新（${done.length}张）。`, failed.length ? '' : 'info');
+            : `「${sceneName}」的时间/天气差分已更新（${done.length} 张）。`, failed.length ? '' : 'info');
         return rendered;
     }
 
@@ -1975,19 +2006,19 @@ export async function handleSettingsAction(action, ctx) {
             const prepareDna = needsSettingsExternalSpriteDna(normalizedAction, settingsState)
                 && spriteDnaPreparationState(sourceDna).needed;
             const confirmed = prepareDna || await dialogs.confirm(needsViews
-                ? `为「${name}」补齐三景别 DNA 并生成立绘，成功采用前保留原图。` : current
+                ? `为「${name}」补齐分景别外貌设定并生成立绘，成功采用前保留原图。` : current
                 ? `重新生成「${name}」的默认立绘，当前这张将被替换。`
                 : `生成「${name}」的默认立绘：将先编写提示词，再生成一张图。`);
             if (!confirmed) return rerenderSettings();
         }
         if (!targetUnchanged()) return generatedOperationFailure(dialogs, globalObj,
-            '角色、衣装或资料作用域已变化，未启动生成。', 'DNA_ADOPTION_CONFLICT');
+            '角色或服装配置已变化，未启动生成。', 'DNA_ADOPTION_CONFLICT');
         if (needsSettingsExternalSpriteDna(normalizedAction, settingsState)) {
             const prepared = await prepareSettingsExternalSpriteDna(normalizedAction, { settingsState, options, dialogs,
                 resolveTarget: requested => spriteAdoptionTarget(settingsState, requested),
                 isOpen: () => state.activeSettings === settingsState, note: spriteNote,
                 persist: () => persistGeneratedLibrary(persistSettingsDraft),
-                startProgress: who => startExpressionProgress(globalObj, `${who}·补齐 DNA`, { stoppable: false }),
+                startProgress: who => startExpressionProgress(globalObj, `${who} · 补齐外貌设定`, { stoppable: false }),
             });
             if (!prepared.ok) return prepared.reason === 'dna-cancelled' ? rerenderSettings()
                 : generatedOperationFailure(dialogs, globalObj, prepared.error, prepared.reason);
@@ -2128,8 +2159,8 @@ export async function handleSettingsAction(action, ctx) {
         const progress = startExpressionProgress(globalObj, `${name}（${outfitName}）`);
         progress.onProgress({ phase: 'write' });
         const confirmed = await dialogs.confirm(current
-            ? `重新生成「${name}」的「${outfitName}」裸体立绘，当前这张将被替换，原装保持不变。`
-            : `生成「${name}」的「${outfitName}」裸体立绘：将先按该角色编写提示词，再生成一张图。该图记录在这套服装上，不替换原装。`);
+            ? `重新生成「${name}」的「${outfitName}」裸体立绘，当前这张将被替换，默认立绘保持不变。`
+            : `生成「${name}」的「${outfitName}」裸体立绘：将先按该角色编写提示词，再生成一张图。该图记录在这套服装上，不替换默认立绘。`);
         if (!confirmed) {
             progress.end();
             return rerenderSettings();
@@ -2303,7 +2334,7 @@ export async function handleSettingsAction(action, ctx) {
             return rerenderSettings();
         }
         if (!targetUnchanged()) { endProgress(); return generatedOperationFailure(dialogs, globalObj,
-            '本次角色身份或衣装已修改，未启动表情生成。', 'OUTFIT_ADOPTION_CONFLICT'); }
+            '角色或服装配置已修改，未启动表情生成。', 'OUTFIT_ADOPTION_CONFLICT'); }
         const slots = { ...(outfitMode ? outfitSpriteSlots(sceneAssets.characterOutfits?.[name]?.[outfitName])
             : sceneAssets.characters?.[name] || {}) };
         // 自建组不进档位：还没图的问一句要不要一起画。
@@ -2311,7 +2342,7 @@ export async function handleSettingsAction(action, ctx) {
             .filter((label) => !moodPresetEntry(label) && !labels.includes(label) && !String(slots[label] || '').trim());
         if (customMissing.length) {
             const shown = `${customMissing.slice(0, 8).join('、')}${customMissing.length > 8 ? ' 等' : ''}`;
-            if (await dialogs.confirm(`另有${customMissing.length}个自建情绪组尚无图片：${shown}。是否一并生成？`)) labels.push(...customMissing);
+            if (await dialogs.confirm(`另有 ${customMissing.length} 个自建情绪组尚无图片：\n${shown}\n是否一并生成？`)) labels.push(...customMissing);
         }
         const filledLabels = labels.filter((label) => String(slots[label] || '').trim());
         const missingLabels = labels.filter((label) => !String(slots[label] || '').trim());
@@ -2342,7 +2373,7 @@ export async function handleSettingsAction(action, ctx) {
         const useDirector = Boolean(directorStatus && directorStatus.ok && !directorReason);
         const routeText = useDirector
             ? (faceRoute ? (bootstrapBase ? '本次先整张生成「平和」作为底图，其余表情只重绘脸部。' : '本次只重绘脸部，其余部分与底图一致。')
-                : bootstrapBase ? '本次先整张生成「平和」作为底图，其余表情使用NAI导演工具。' : '本次使用NAI导演工具，在默认立绘上修改表情。')
+                : bootstrapBase ? '本次先整张生成「平和」作为底图，其余表情使用 NAI 导演工具。' : '本次使用 NAI 导演工具，在默认立绘上修改表情。')
             : directorStatus && (faceRoute || directorReason !== '未开启「使用NAI导演工具」') ? `本次整张生成：${directorReason}。` : '';
         if ((retry || resume) && routeText) showGeneratedNotice(globalObj, routeText, 'info');
         if (!retry && !resume) {
@@ -2355,27 +2386,26 @@ export async function handleSettingsAction(action, ctx) {
             }
             const paintNames = paintItems.map((item) => item.mood).join('、');
             const writeNames = writeLabels.join('、');
-            const confirmed = await dialogs.confirm((routeText ? `${routeText}
-` : '') + (singleDefault
-                ? `给${who}画1张「平和」，表情先共用。`
+            const confirmed = await dialogs.confirm((routeText ? `${routeText}\n` : '') + (singleDefault
+                ? `给${who}生成 1 张「平和」立绘，其余表情先共用。`
                 : !writeLabels.length
-                ? `${customPick ? '所选' : '这一档'}还有${paintItems.length}张已写好提示词、尚未出图：${paintNames}。将只补画这${paintItems.length}张，不重写提示词。`
+                ? `${customPick ? '所选' : '这一档'}还有 ${paintItems.length} 张已写好提示词、尚未出图：\n${paintNames}\n将直接补画这 ${paintItems.length} 张，不重写提示词。`
                 : !paintItems.length
                     ? (missingLabels.length === labels.length
-                        ? `生成${who}的${missingLabels.length}张表情差分：${writeNames}。`
-                        : `${customPick ? '所选' : '这一档'}还有${missingLabels.length}张尚未生成：${writeNames}。将只生成这${missingLabels.length}张，已有的${filledLabels.length}张保持不变。`)
-                    : `${customPick ? '所选' : '这一档'}还有${missingLabels.length}张尚未生成。其中${paintItems.length}张已有提示词，将直接补画：${paintNames}；另外${writeLabels.length}张需先编写提示词：${writeNames}。已有的${filledLabels.length}张保持不变。`));
+                        ? `为${who}生成 ${missingLabels.length} 张表情差分：\n${writeNames}`
+                        : `${customPick ? '所选' : '这一档'}还有 ${missingLabels.length} 张尚未生成：\n${writeNames}\n将只生成这 ${missingLabels.length} 张，已有的 ${filledLabels.length} 张保持不变。`)
+                    : `${customPick ? '所选' : '这一档'}还有 ${missingLabels.length} 张尚未生成：\n· 已有提示词，直接补画（${paintItems.length} 张）：${paintNames}\n· 需先编写提示词（${writeLabels.length} 张）：${writeNames}\n已有的 ${filledLabels.length} 张保持不变。`));
             if (!confirmed) return rerenderSettings();
         }
         let result;
         if (!targetUnchanged()) {
             endProgress();
             return generatedOperationFailure(dialogs, globalObj,
-                '角色、衣装或作用域已变化，未启动表情生成。', 'OUTFIT_ADOPTION_CONFLICT');
+                '角色或服装配置已变化，未启动表情生成。', 'OUTFIT_ADOPTION_CONFLICT');
         }
         const onOutfitDna = outfitMode && !nude ? async (clothing) => {
             if (!targetUnchanged() || clothing.name !== outfitName)
-                return { ok: false, reason: 'OUTFIT_ADOPTION_CONFLICT', error: '角色、衣装或作用域已变化，未保存服装 DNA' };
+                return { ok: false, reason: 'OUTFIT_ADOPTION_CONFLICT', error: '角色或服装配置已变化，未保存服装描述' };
             const prepared = prepareOutfitDnaSave(sceneAssets, name, outfitName, clothing.description,
                 { readWardrobe: draftEffectiveAssets(settingsState).wardrobe, descriptionHalfBody: clothing.descriptionHalfBody });
             if (!prepared.ok) return prepared;
@@ -2384,7 +2414,7 @@ export async function handleSettingsAction(action, ctx) {
             const persisted = persistGeneratedLibrary(persistSettingsDraft);
             if (operationFailed(persisted)) {
                 restoreAdoptionFields(sceneAssets, previous);
-                return { ok: false, reason: 'outfit-dna-save-failed', error: '服装 DNA 保存失败，未发起绘图' };
+                return { ok: false, reason: 'outfit-dna-save-failed', error: '服装描述保存失败，未发起绘图' };
             }
             const saved = resolveWardrobePrompt(draftEffectiveAssets(settingsState).wardrobe,
                 sceneAssets.characterOutfits?.[name]?.[outfitName], outfitName);
@@ -2495,7 +2525,7 @@ export async function handleSettingsAction(action, ctx) {
         // 中途停止时已画好的图照样入库：只要有成功项就继续往下保存，不走失败分支。
         const anyPainted = Boolean(result && (result.items || []).some((item) => item.ok && item.imageId));
         if (!result || (!result.ok && !anyPainted)) return failed(result && result.error);
-        if (!targetUnchanged()) return failed('角色、衣装或资料作用域已变化，原资料保持不变');
+        if (!targetUnchanged()) return failed('角色或服装配置已变化，原资料保持不变');
         const adoptedRecords = [];
         const verifiedSprites = new Set();
         let candidateDescription;
@@ -2503,7 +2533,7 @@ export async function handleSettingsAction(action, ctx) {
             if (!item.ok || !item.imageId || item.promptRecipe?.outfitMode !== 'template') continue;
             const authoritative = await readSpriteAdoptionRecord(service, item.imageId, item);
             if (!authoritative.ok) continue;
-            if (!targetUnchanged()) return failed('候选回读期间角色、衣装或作用域已变化，原资料保持不变');
+            if (!targetUnchanged()) return failed('角色或服装配置已变化，原资料保持不变');
             const record = authoritative.record;
             verifiedSprites.add(`igs-gen:${item.imageId}`);
             // 衣装资料对不上的那张只放图，不登记衣装。
@@ -2511,7 +2541,7 @@ export async function handleSettingsAction(action, ctx) {
             if (selected?.length !== 1 || (outfitMode && selected[0].name !== outfitName)) continue;
             adoptedRecords.push({ item, record, selected });
         }
-        if (!targetUnchanged()) return failed('本次角色身份、衣装或目标图槽已变化，生成图片保留');
+        if (!targetUnchanged()) return failed('角色、服装或表情立绘已变化，生成图片已保留');
         const liveAssets = sceneAssets;
         let mergedAssets = liveAssets, outfitPatch = {};
         // 所有异步回读结束后才从最新库构造补丁，避免前一张的整库补丁覆盖并行保存。
@@ -2578,12 +2608,12 @@ export async function handleSettingsAction(action, ctx) {
         restoreBusy();
         const kept = (result.items || []).filter((item) => item.error === '已停止' && item.caption).length;
         // 失败原因（超时、插件报错）也记在格子的注记里，但界面上看不到，这里直接说出来。
-        if (result.stopped) showGeneratedNotice(globalObj, `已停止，画好了${painted}张。${kept ? `剩下${kept}张的词已写好，点「继续生图」接着画。` : ''}`, 'info');
-        else if (retry && painted) showGeneratedNotice(globalObj, `「${subject}」的「${mood}」已换上。`, 'info');
+        if (result.stopped) showGeneratedNotice(globalObj, `已停止，已生成 ${painted} 张。${kept ? `剩下 ${kept} 张的提示词已写好，点「继续生图」可接着生成。` : ''}`, 'info');
+        else if (retry && painted) showGeneratedNotice(globalObj, `「${subject}」的「${mood}」已替换。`, 'info');
         else if (retry) generationFailure(globalObj, dialogs, `「${subject}」的「${mood}」未能生成：${firstError}${hadImage ? '\n原有图片保持不变。' : ''}`, 'expression-generate-failed');
         else if (!painted) generationFailure(globalObj, dialogs, `「${subject}」未能生成可用的图片：${firstError}`, 'expression-generate-failed');
-        else if (failedItems.length) showGeneratedNotice(globalObj, `已生成${painted}张，${failedItems.length}张未能生成：${firstError}。失败的格子可单独「重新生成」。`);
-        else showGeneratedNotice(globalObj, `「${subject}」画好${painted}张表情差分。`, 'info');
+        else if (failedItems.length) showGeneratedNotice(globalObj, `已生成 ${painted} 张，${failedItems.length} 张未能生成：${firstError}。失败的项可单独「重新生成」。`);
+        else showGeneratedNotice(globalObj, `「${subject}」已生成 ${painted} 张表情差分。`, 'info');
         return rendered;
     }
 
@@ -2735,7 +2765,7 @@ export async function handleSettingsAction(action, ctx) {
         root.statusAvatarCrops = { ...normalizeStatusAvatarCrops(previous), [charName]: crop };
         const persisted = persistSettingsDraft();
         if (persisted.ok === false) { root.statusAvatarCrops = previous; return persisted; }
-        showGeneratedNotice(globalObj, hud.avatarSource === 'sprite' ? '头像取景已保存。' : '头像取景已保存；「界面 → 状态栏 → 头像来源」选「跟随立绘」后生效。', 'info');
+        showGeneratedNotice(globalObj, hud.avatarSource === 'sprite' ? '头像取景已保存。' : '头像取景已保存；「界面 › 背景状态 › 状态栏 › 头像来源」选「跟随立绘」后生效。', 'info');
         return rerenderSettings();
     }
 
@@ -3119,6 +3149,14 @@ export async function handleSettingsAction(action, ctx) {
         return rerenderSettings();
     }
 
+    if (normalizedAction === 'comm-prompt-reset') {
+        const readerDraft = settingsState.draft.readerSettings = settingsState.draft.readerSettings || {};
+        readerDraft.commReader = { ...(readerDraft.commReader || {}), promptRule: '' };
+        const persisted = persistSettingsDraft();
+        if (persisted.ok === false) return persisted;
+        return rerenderSettings();
+    }
+
     // 直播提示词里平台栏的写法恢复默认（自定义留空即用默认）。
     if (normalizedAction === 'forum-prompt-reset' || normalizedAction === 'forum-anke-prompt-reset') {
         const readerDraft = settingsState.draft.readerSettings = settingsState.draft.readerSettings || {};
@@ -3466,11 +3504,11 @@ export async function handleSettingsAction(action, ctx) {
         };
         const had = Boolean(normalizeStatusAvatars(sceneAssets.statusAvatars)[charName]);
         const confirmed = await dialogs.confirm(had
-            ? `重新生成「${charName}」的Q版头像，当前头像将被替换。`
-            : `生成「${charName}」的Q版头像。`);
+            ? `重新生成「${charName}」的 Q 版头像，当前头像将被替换。`
+            : `生成「${charName}」的 Q 版头像。`);
         if (!confirmed) return rerenderSettings();
         if (!targetUnchanged()) return generatedOperationFailure(dialogs, globalObj,
-            '角色、默认衣装或作用域已变化，未启动头像生成。', 'stale-target');
+            '角色或服装配置已变化，未启动头像生成。', 'stale-target');
         let result;
         const progress = startExpressionProgress(globalObj, `${charName}·Q版头像`);
         try {
@@ -3735,7 +3773,7 @@ export async function handleSettingsAction(action, ctx) {
 
     if (normalizedAction === 'fetch-nai-models') {
         settingsState.asyncState.naiModels = NAI_OFFICIAL_MODELS.slice();
-        settingsState.asyncState.naiModelsMessage = `NAI官方没有模型列表接口，已载入内置${NAI_OFFICIAL_MODELS.length}个模型（V5 / V4.5 / V4）。`;
+        settingsState.asyncState.naiModelsMessage = `NAI 官方没有模型列表接口，已载入内置 ${NAI_OFFICIAL_MODELS.length} 个模型（V5 / V4.5 / V4）。`;
         return rerenderSettings();
     }
 
@@ -4152,7 +4190,7 @@ export async function handleSettingsAction(action, ctx) {
             ? await Promise.resolve(nav.clipboard.writeText(text)).then(() => true, () => false)
             : false;
         settingsState.asyncState.promptRuleStatus = copied ? '已复制词表展开后的完整规则。' : '复制失败，请在弹窗中手动复制。';
-        const turnOff = (scenePromptRuleEnabled(assets) ? '粘贴后请关闭「自动注入格式规则」，以免重复发送。' : '') + '衣装资料为复制时的静态快照，不会随下一轮自动更新。';
+        const turnOff = (scenePromptRuleEnabled(assets) ? '粘贴后请关闭「自动注入格式规则」，以免重复发送。' : '') + '服装资料仅保留复制时的当前内容，不会随后续对话自动更新。';
         if (typeof dialogs.edit === 'function') {
             await dialogs.edit(copied ? `已复制到剪贴板，可粘贴到酒馆预设中新建的提示词条目。${turnOff}` : '复制失败，请手动全选下方内容后复制。', text, { okLabel: '关闭' });
         }
@@ -4365,8 +4403,6 @@ export async function handleSettingsAction(action, ctx) {
                     const t = scene.times[timeName];
                     if (typeof t === 'object') t.url = url;
                     else scene.times[timeName] = { url, weathers: {} };
-                    const persisted = persistSettingsDraft();
-                    if (persisted.ok === false) return persisted;
                 }
             }
         }
@@ -4555,7 +4591,7 @@ export async function handleSettingsAction(action, ctx) {
         if (!target.name || !target.library || target.borrowed) return { ok: false, reason: 'DNA_ADOPTION_SCOPE' };
         const source = normalizeCharacterDna(target.library.characterDna?.[target.name]);
         if (source.version === 2) return rerenderSettings();
-        if (!await dialogs.confirm(`为「${target.name}」启用内置生图的三景别 DNA？旧字段保留；使用内置 NAI 生成立绘时补齐景别资料。外部来源仅接收文字参考，继续使用自己的生成逻辑。现有立绘继续使用。`)) return rerenderSettings();
+        if (!await dialogs.confirm(`为「${target.name}」开启分景别外貌设定？原有外貌内容会保留；使用内置 NAI 生成立绘时会自动补齐各景别资料。外部生图来源仅作为文字参考，仍按其原有方式生成，现有立绘不受影响。`)) return rerenderSettings();
         const live = spriteAdoptionTarget(settingsState, target.name);
         if (live.scope !== target.scope)
             return { ok: false, reason: 'DNA_ADOPTION_CONFLICT' };
@@ -4678,7 +4714,7 @@ export async function handleSettingsAction(action, ctx) {
         const st = getSillyTavernContext(globalObj) || {};
         const name = String(st.name1 || '').trim();
         const alertFn = (msg) => { if (globalObj.alert) globalObj.alert(msg); };
-        if (!name || ['__proto__', 'constructor', 'prototype'].includes(name)) { alertFn('没读到酒馆的User名，请先在酒馆里选好User设定'); return rerenderSettings(); }
+        if (!name || ['__proto__', 'constructor', 'prototype'].includes(name)) { alertFn('未读取到酒馆人设名，请先在酒馆中选择当前主角人设'); return rerenderSettings(); }
         const persona = String((st.powerUserSettings && st.powerUserSettings.persona_description) || '')
             .replace(/\{\{user\}\}/gi, name).replace(/\s+/g, ' ').trim();
         const sceneAssets = draftAssetLibrary(settingsState, editTarget);
@@ -4717,7 +4753,7 @@ export async function handleSettingsAction(action, ctx) {
         const name = decodeSeg(normalizedAction.slice('scene-remove-dna-char:'.length));
         const sceneAssets = draftAssetLibrary(settingsState, editTarget);
         const globalObj = options.global || globalThis;
-        if (!await dialogs.confirm(`删除角色「${name}」的外貌（DNA）？`)) return rerenderSettings();
+        if (!await dialogs.confirm(`删除角色「${name}」的外貌设定（DNA）？`)) return rerenderSettings();
         sceneAssets.characterDna = removeCharacterDna(sceneAssets.characterDna, name);
         const persisted = persistSettingsDraft();
         if (persisted.ok === false) return persisted;
@@ -4946,7 +4982,7 @@ export async function handleSettingsAction(action, ctx) {
             if (state.activeSettings !== settingsState || settingsState.draft !== initialDraft
                 || settingsState.asyncState.assetScopeKey !== initialScope
                 || !Object.hasOwn(draftAssetLibrary(settingsState, editTarget).characters || {}, oldName))
-                return { ok: false, reason: 'OUTFIT_ADOPTION_CONFLICT', error: '角色或作用域已变化，请重新改名' };
+                return { ok: false, reason: 'OUTFIT_ADOPTION_CONFLICT', error: '角色配置已变化，请重新改名' };
             sceneAssets = draftAssetLibrary(settingsState, editTarget);
             const chars = sceneAssets.characters || {};
             const aliases = sceneAssets.characterAliases || {};
@@ -5177,7 +5213,7 @@ export async function handleSettingsAction(action, ctx) {
         if (settingsState.asyncState.moodReclassifying) return { ok: false, reason: 'mood-reclassify-busy' };
         if (!total) return rerenderSettings();
         if (typeof options.requestMoodClassification !== 'function') return generationFailure(globalObj, dialogs, '当前无法调用AI分类。', 'mood-classification-unavailable');
-        if (!await dialogs.confirm(`用备用模型整理全部${groups.length}组、${total}个情绪词：重新归组，并剔除动作、神态等不是情绪的词。继续？`)) return rerenderSettings();
+        if (!await dialogs.confirm(`用备用模型整理全部 ${groups.length} 组、${total} 个情绪词：重新归组，并剔除动作、神态等非情绪词。是否继续？`)) return rerenderSettings();
         const originalAssets = settingsState.draft.bridge.sceneAssets;
         const originalGroups = cloneData(groups);
         settingsState.asyncState.moodReclassifying = true;
@@ -5733,7 +5769,7 @@ async function importAllSettings(settingsState, options, dialogs, ctx, persistSe
         pageAlert(dialogs, globalObj, `导入失败：${parsed.message}`);
         return rerenderSettings();
     }
-    if (!await dialogs.confirm(`用「${file.fileName}」覆盖当前的全局配置？场景、角色、衣柜和各角色卡的资料保持不动。API Key保留本机现有的。`, { okLabel: '导入' })) return rerenderSettings();
+    if (!await dialogs.confirm(`用「${file.fileName}」覆盖当前的全局配置？场景、角色、衣柜和各角色卡的资料保持不动，API Key 保留本机现有的。`, { okLabel: '导入' })) return rerenderSettings();
     const before = cloneData(settingsState.draft);
     const normalized = ctx.normalizeImportedSettings({ bridge: parsed.bridge, readerSettings: parsed.readerSettings });
     settingsState.draft.bridge = normalized.bridge;
@@ -5849,7 +5885,7 @@ async function handlePresetAction(action, settingsState, options, dialogs, persi
             try { data = JSON.parse(new TextDecoder().decode(file.bytes)); } catch (error) { data = null; }
         }
         if (!isLegacyPresetData(data)) {
-            alertFn(isZipBytes(file.bytes) ? '该压缩包不是素材预设（角色卡素材包请使用「导入角色卡素材包」）。' : '该文件不是素材预设。');
+            alertFn(isZipBytes(file.bytes) ? '该压缩包不是素材预设（角色卡素材包请点击顶部的「导入素材」）。' : '该文件不是素材预设。');
             return rerenderSettings();
         }
         const name = await askName('导入预设，名字：', (archive && archive.name) || String(file.fileName || '').replace(/\.(?:json|zip)$/i, '') || '导入的预设');

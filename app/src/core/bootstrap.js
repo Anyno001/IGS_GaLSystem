@@ -1,3 +1,4 @@
+import { readSavedChatMetadata } from '../host/saved-chat-metadata.js';
 import { normalizePromptEntries, resolveEntryPlacement } from '../scene/prompt-entries.js';
 import { createMediaRuntime } from '../media/media-runtime.js';
 import { createPublicApi, attachPublicApi, detachPublicApi } from '../api/public-api.js';
@@ -49,7 +50,7 @@ import { createExtensionPanel } from '../host/extension-panel.js';
 import { createReaderImageService } from '../generated-images/reader-image-service.js';
 import { createPromptInjector } from '../host/prompt-injector.js';
 import { createStatsRuntime } from './stats-runtime.js';
-import { normalizeStatusHudSettings, resolveStatusHudPicks } from '../data/shujuku/status-hud-model.js';
+import { normalizeStatusHudSettings, resolveStatusAvatar, resolveStatusHudPicks } from '../data/shujuku/status-hud-model.js';
 import { createWorldRoles } from '../scene/stats/stat-world-roles.js';
 import { createOriginRuntime, originLegacyActive } from './origin-runtime.js';
 import { createModelProfilesStore } from '../storage/model-profiles-file.js';
@@ -94,7 +95,7 @@ import { protectedAssetImageIds } from '../generated-images/illustration/asset-i
 import { createItemAndCgServices } from './item-cg-services.js';
 import { createIndexedDbGeneratedAssetStore } from '../media/generated-asset-store.js';
 import { createCanvasImageCodec } from '../media/canvas-image-codec.js';
-import { isGeneratedAssetUrl, generatedAssetIdOf } from '../scene/asset-match.js';
+import { isGeneratedAssetUrl, generatedAssetIdOf, resolveSpriteAsset } from '../scene/asset-match.js';
 import { createAlphaMatte } from '../media/alpha-matte.js';
 import { firstMoodWord, resolvePromptRuleContent, scenePromptRuleEnabled } from '../scene/prompt-rule-content.js';
 import { buildTagGrammar, DEPTH0_REMINDER, GRAMMAR_HEADER, normalizePromptPlacement } from '../visual/igs-ui/tag-grammar.js';
@@ -113,8 +114,12 @@ import { createStatsSheetContext } from '../host/stats-sheet-context.js';
 import { applyCombatRuleModifiers, combatExpansionEnabled, combatCooldownFloorsOf, combatGrammarEnabled, findPendingCombatReport, resolveChallengePromptSegment, resolveCombatNarrationSegment, resolveCombatPartySegment, resolveCombatPromptRule } from '../scene/combat-prompt.js';
 import { mergeCheckInputs, resolveCheckRollsSegment } from '../scene/check-rolls.js';
 import { isMatteUnlocked } from '../media/matte-unlock.js';
+import { createPopupBridge } from './popup-bridge.js';
+import { attachPopupToasts } from './popup-toasts.js';
+import { isPopupBridgeOn, POPUP_BRIDGE_TOGGLE_EVENT } from '../media/popup-bridge-unlock.js';
+import { syncStatusBarRegex } from '../visual/status-bar/tag-regex.js';
 
-const IGS_VERSION = '0.41.43';
+const IGS_VERSION = '0.41.81';
 const SCENE_ASSETS_INJECTION_INITIAL_DELAY_MS = 3000;
 const SCENE_ASSETS_INJECTION_RETRY_MS = 1500;
 
@@ -146,8 +151,8 @@ export function createImageJobReporter(globalObject, getBridge, log, getReaderNo
 }
 
 const OPEN_FAILURE_TEXT = Object.freeze({
-    'no-readable-text': '本楼未读取到可显示的正文，阅读器未打开。请检查正文标签设置。',
-    'no-message': '当前聊天没有可读取的楼层。',
+    'no-readable-text': '当前楼层未读取到可显示的正文，请检查正文标签设置',
+    'no-message': '当前聊天暂无可显示的楼层',
     'no-chat': '当前无法启用阅读器，请进入对话后再生成。',
 });
 
@@ -158,7 +163,7 @@ function noChatOpen(globalObject) {
 }
 
 function notifyOpenFailure(globalObject, reason) {
-    const text = OPEN_FAILURE_TEXT[reason] || `阅读器未打开（${reason || '未知原因'}）。`;
+    const text = OPEN_FAILURE_TEXT[reason] || '阅读器暂时未能打开，请稍后重试';
     console.warn('[IGS] 打开阅读器失败：', reason);
     const toastr = globalObject && globalObject.toastr;
     if (toastr && typeof toastr.warning === 'function') toastr.warning(text, 'IGS');
@@ -282,6 +287,11 @@ export function bootstrapIGS(options = {}) {
         const bridge = peekBridge();
         return String(resolveLegacyReaderMode(undefined, state.legacyIgs && state.legacyIgs.displayMode, bridge) || bridge.openMode || 'pc');
     };
+    // 通讯模式开着且没屏蔽生图：照片标签是出图触发点（见 auto-illustration-service.js 的 commPhotoMode）。
+    const commPhotoNow = () => {
+        const comm = ((getUnifiedSettingsSnapshot() || {}).readerSettings || {}).commReader;
+        return comm && comm.on === true && comm.noImages !== true ? { rate: comm.photoRate } : null;
+    };
     const illustrationService = options.illustrationService || createAutoIllustrationService({
         messageHost: illustrationMessageHost,
         llm: secondaryLlm,
@@ -289,6 +299,7 @@ export function bootstrapIGS(options = {}) {
         store: illustrationStore,
         mediaCache,
         getSettings: () => readImageBridge().autoIllustration,
+        getCommPhoto: commPhotoNow,
         getReaderMode: readerModeNow,
         getViewport: () => readCgViewport(globalObject, readerModeNow()),
         getSceneAssets: () => sceneAssetsNow(readImageBridge().sceneAssets),
@@ -392,8 +403,8 @@ export function bootstrapIGS(options = {}) {
             saveAssets: sceneAssets => saveUnifiedSettings({ bridge: { sceneAssets } }),
             onAssetsSaved: (before, next) => app.igsUi?.syncStoryOutfitDraft?.(before, next),
             onAutoResult(_row, result) {
-                if (result?.ok) reportImageJob('success', '剧情衣装和对应立绘已入库');
-                else reportImageJob('error', '剧情衣装自动处理未完成，请查看衣装审核与生图日志');
+                if (result?.ok) reportImageJob('success', '剧情服装和对应立绘已保存');
+                else reportImageJob('error', '剧情服装自动处理未完成，请在服装审核或生图日志中查看详情');
             },
         }) : null;
     generatedAssetStore.setReferenceResolver?.(() => readImageBridge().sceneAssets);
@@ -426,6 +437,9 @@ export function bootstrapIGS(options = {}) {
         destroyed: false,
     };
 
+    // 弹窗外放（隐藏模式）：开关与暗号见 media/popup-bridge-unlock.js；阅读器开着时不转发。
+    const popupBridge = createPopupBridge({ events, global: globalObject, allowed: () => (((getUnifiedSettingsSnapshot() || {}).bridge || {}).showToasts !== false), readerOpen: () => { try { return Boolean(app.igsUi && app.igsUi.getState().activeReader); } catch (error) { return false; } } });
+    events.on(IMAGE_ACTIVITY_EVENT, (event) => { if (event && event.type === 'end' && event.ok !== null) popupBridge.emit('image', { id: event.id, imageKind: event.kind, ok: event.ok === true, error: event.error || '' }); });
     const app = {
         version: IGS_VERSION,
         // 公开接口 IGS.api.characters 的只读读取器。
@@ -440,11 +454,47 @@ export function bootstrapIGS(options = {}) {
         },
         // 公开接口 IGS.stats 的只读读取器；runtime 在 app 之后创建，调用时再取。
         statsReaders: {
+            onPopup: (handler) => popupBridge.subscribe(handler),
             fame: () => (app.statsRuntime && typeof app.statsRuntime.fameSnapshot === 'function' ? app.statsRuntime.fameSnapshot() : []),
             investigator: () => (app.statsRuntime && typeof app.statsRuntime.investigatorSnapshot === 'function' ? app.statsRuntime.investigatorSnapshot() : null),
             npcCoc: (name) => (app.statsRuntime && typeof app.statsRuntime.npcCocSnapshot === 'function' ? app.statsRuntime.npcCocSnapshot(name) : null),
             importNpcCocText: (text) => (app.statsRuntime && typeof app.statsRuntime.importNpcCocText === 'function' ? app.statsRuntime.importNpcCocText(text) : Promise.resolve({ ok: false, reason: 'stats-runtime-missing', created: [], skipped: [] })),
             favor: () => (app.statsRuntime && typeof app.statsRuntime.favorSnapshot === 'function' ? app.statsRuntime.favorSnapshot() : []),
+            // 主角状态栏条目（体力、压力、金钱等，与 IGS 状态栏同源）：[{ label, percent, display }]；未启用返回 []。
+            hero: () => {
+                const lookup = app.statsRuntime && typeof app.statsRuntime.protagonistLookup === 'function' ? app.statsRuntime.protagonistLookup() : null;
+                const found = typeof lookup === 'function' ? lookup('主角') : null;
+                return found && Array.isArray(found.metrics) ? found.metrics.map((m) => ({ label: m.label, percent: m.percent, display: m.display })) : [];
+            },
+            // 状态栏头像的可显示地址（igs-gen: 已换成实际图片，图还没读出来时为空串）；按名字依次试别名。
+            avatar: (names) => app.statsReaders.avatarInfo(names).url,
+            // 状态栏头像：{ url, kind }。先取自定义头像；状态栏头像来源选了「跟随立绘」且没有自定义头像时，
+            // 取角色素材里的立绘（不开阅读器也能用），kind 为 'sprite'，由状态栏裁脸。
+            avatarInfo: (names) => {
+                const assets = sceneAssetsNow(readImageBridge().sceneAssets);
+                const show = (raw) => {
+                    if (!raw) return '';
+                    if (!isGeneratedAssetUrl(raw)) return raw;
+                    const url = assetGenerationService && typeof assetGenerationService.resolveUrl === 'function' ? assetGenerationService.resolveUrl(raw) : '';
+                    return url ? String(url) : '';
+                };
+                const list = Array.isArray(names) ? names : [names];
+                for (const name of list) {
+                    const url = show(resolveStatusAvatar(assets && assets.statusAvatars, name));
+                    if (url) return { url, kind: 'avatar' };
+                }
+                const source = normalizeStatusHudSettings(((getUnifiedSettingsSnapshot() || {}).readerSettings || {}).statusHud).avatarSource;
+                if (source === 'sprite') {
+                    for (const name of list) {
+                        try {
+                            const sprite = resolveSpriteAsset(name, '', { sceneAssets: assets });
+                            const url = sprite && sprite.url ? show(String(sprite.url)) : '';
+                            if (url) return { url, kind: 'sprite' };
+                        } catch (error) { /* 取不到立绘就退回首字占位 */ }
+                    }
+                }
+                return { url: '', kind: '' };
+            },
         },
         // 公开接口 IGS.api.notify 的播放回调；igsUi 在 app 之后挂载，调用时再取。
         notifyPlayer: {
@@ -484,10 +534,20 @@ export function bootstrapIGS(options = {}) {
     let publicApi = null;
     let sceneAssetsInjectionTimer = null;
     // 卡牌战斗服务：statsRuntime 在阅读器之后创建，buildMode 按需读取；设置变化与新楼出图就绪时同步。
+    // 属性底数与剧情货币配置共用：IGS 自己持有的聊天级数据写在 chat_metadata，保存后读回服务器确认。
+    const igsChatMetadata = () => {
+        const context = resolveTavernContext();
+        return context?.chatMetadata && typeof context.saveMetadata === 'function'
+            ? { data: context.chatMetadata, save: () => context.saveMetadata(),
+                verify: async (key, expected) => {
+                    const saved = await readSavedChatMetadata(context, globalObject.fetch?.bind(globalObject));
+                    return saved ? JSON.stringify(saved[key]) === JSON.stringify(expected) : null;
+                } } : null;
+    };
     const chatStore = createIgsChatStore({
         storage: storageLike,
         onAttributesConfirmed: owner => { scheduleStatsChanged(owner); prepareCombatProtagonist(); },
-        onAttributesPending: () => app.statsRuntime?.refreshAttributeRecovery(),
+        chatMetadata: igsChatMetadata,
         api: () => globalObject.AutoCardUpdaterAPI || null,
         chatId: () => String(illustrationMessageHost.getChatId?.() || ''),
         userName: () => illustrationMessageHost.getUserName?.() || '',
@@ -651,7 +711,7 @@ export function bootstrapIGS(options = {}) {
         getIllustrationSource: (messageId) => illustrationMessageHost.readFloor(messageId),
         getIllustrationUrl: (query) => illustrationService.getIllustrationUrl(query),
         illustrations: illustrationService,
-        isIllustrationEnabled: () => { const cfg = readImageBridge().autoIllustration || {}; return Boolean(cfg.nsfwEnabled || cfg.interludeEnabled); },
+        isIllustrationEnabled: () => { const cfg = readImageBridge().autoIllustration || {}; return Boolean(cfg.nsfwEnabled || cfg.interludeEnabled || commPhotoNow()); },
         onIllustrationUpdated: (handler) => events.on(ILLUSTRATION_UPDATED_EVENT, handler),
         onIllustrationProgress: (handler) => events.on(ILLUSTRATION_PROGRESS_EVENT, handler),
         onImageActivity: (handler) => events.on(IMAGE_ACTIVITY_EVENT, handler),
@@ -809,9 +869,12 @@ export function bootstrapIGS(options = {}) {
     publicApi = createPublicApi(app);
     // QR 按钮经 loader 直接调用此入口，失败时 loader 只写控制台，表现为点击无反应；失败原因在此提示。
     const openLatestAny = publicApi.openLatestAvailable;
-    const openLatestQuiet = (...args) => (noChatOpen(globalObject)
-        ? (notifyOpenFailure(globalObject, 'no-chat'), Promise.resolve({ ok: false, reason: 'no-chat', notified: true }))
-        : openLatestAny(...args));
+    // 隐藏模式（只用设置器和状态栏、不开阅读器）：QR、魔杖等所有「打开阅读器」的入口一律改开设置器。
+    const openLatestQuiet = (...args) => (isPopupBridgeOn(globalObject)
+        ? Promise.resolve(publicApi.openSettings({})).then(() => ({ ok: true, reason: 'settings-instead' }))
+        : noChatOpen(globalObject)
+            ? (notifyOpenFailure(globalObject, 'no-chat'), Promise.resolve({ ok: false, reason: 'no-chat', notified: true }))
+            : openLatestAny(...args));
     publicApi.openLatestAvailable = (...args) => Promise.resolve()
         .then(() => openLatestQuiet(...args))
         .then((result) => {
@@ -828,7 +891,7 @@ export function bootstrapIGS(options = {}) {
         global: globalObject,
         media,
         version: app.version,
-        label: '沉浸式Galgame系统',
+        label: '沉浸式 Galgame 系统',
         open: (mode) => openLatestQuiet(mode),
         resolveMode: () => {
             const snapshot = publicApi.getUnifiedSettings({});
@@ -837,7 +900,7 @@ export function bootstrapIGS(options = {}) {
     });
     app.extensionPanel = options.extensionPanel || createExtensionPanel({
         global: globalObject,
-        label: '沉浸式Galgame系统',
+        label: '沉浸式 Galgame 系统',
         openSettings: () => publicApi.openSettings({}),
         openReader: () => publicApi.openLatestAvailable(),
         getEntryConfig: () => resolveEntryConfig(),
@@ -1175,6 +1238,7 @@ export function bootstrapIGS(options = {}) {
         // 剧情货币是物品表里的一行：与战斗共用背包写口。
         currencyInventory: () => chatStore.get().inventory,
         currencyEditStorage: storageLike,
+        chatMetadata: igsChatMetadata,
         pointsExchange: () => combatServices.points?.() || null,
         combatPrompt: (type) => {
             const readerSettings = (getUnifiedSettingsSnapshot() || {}).readerSettings;
@@ -1197,8 +1261,9 @@ export function bootstrapIGS(options = {}) {
         worldviewOf: () => resolveWorldview(((getUnifiedSettingsSnapshot() || {}).bridge || {}).sceneAssets),
         resumeReply: () => hostAdapter.resumeReply?.(),
         // 掷骰卡（v2 §9.1）：阅读器开着时播放，没开不补播。
-        onCheck: ({ detail }) => { try { app.igsUi && typeof app.igsUi.playStatsCheck === 'function' && app.igsUi.playStatsCheck(detail); } catch (error) { /* */ } },
-        onNotices: () => { try { app.igsUi && typeof app.igsUi.syncStatsNotices === 'function' && app.igsUi.syncStatsNotices(); } catch (error) { /* */ } },
+        favorOnly: () => isPopupBridgeOn(globalObject),
+        onCheck: ({ detail }) => { try { popupBridge.emit('check', { detail }); } catch (error) { /* */ } try { app.igsUi && typeof app.igsUi.playStatsCheck === 'function' && app.igsUi.playStatsCheck(detail); } catch (error) { /* */ } },
+        onNotices: (list) => { try { popupBridge.emit('stats-notice', { notices: list }); } catch (error) { /* */ } try { app.igsUi && typeof app.igsUi.syncStatsNotices === 'function' && app.igsUi.syncStatsNotices(); } catch (error) { /* */ } },
         onBuildPolicyChange: prepareCombatProtagonist,
         onChange: (statsState, entry, info) => {
             scheduleStatsChanged();
@@ -1216,6 +1281,7 @@ export function bootstrapIGS(options = {}) {
                 const snap = getUnifiedSettingsSnapshot() || {};
                 const hudOn = normalizeStatusHudSettings((snap.readerSettings || {}).statusHud).enabled;
                 for (const line of statsNoticeLines(hudOn ? fx : { ...fx, growth: [] })) {
+                    try { popupBridge.emit('notice', { level: 'info', text: line }); } catch (error) { /* */ }
                     try { notice.call(app.igsUi, 'info', line); } catch (error) { /* 细线出错不影响结算 */ }
                 }
             }
@@ -1233,8 +1299,33 @@ export function bootstrapIGS(options = {}) {
     state.combatProtagonistOff = combatServices.onProtagonistUpdated((value) => {
         if (value?.status === 'ready') scheduleStatsChanged();
     });
+    const popupToastsOff = attachPopupToasts({ subscribe: (handler) => popupBridge.subscribe(handler), global: globalObject });
+    // 数值状态栏（隐藏模式，与弹窗外放同一个开关）：开着时往酒馆写入显示正则，把 [igs-stat] 标签换成自带 CSS 与脚本的状态栏。
+    const syncStatusBar = () => {
+        if (state.destroyed) return;
+        const on = isPopupBridgeOn(globalObject);
+        if (on === lastStatusBarOn) return;
+        lastStatusBarOn = on;
+        syncStatusBarRegex(on, globalObject).then((result) => console.info('[IGS 状态栏]', on ? '开启' : '关闭', result), () => {});
+    };
+    let lastStatusBarOn = null;
+    const onStatusBarStorage = (event) => {
+        if (!event || event.key == null || event.key === 'igs.popupBridge') syncStatusBar();
+    };
+    try {
+        globalObject.addEventListener?.(POPUP_BRIDGE_TOGGLE_EVENT, syncStatusBar);
+        globalObject.addEventListener?.('storage', onStatusBarStorage);
+    } catch (error) { /* */ }
+    state.statusBarOff = () => {
+        popupToastsOff();
+        try {
+            globalObject.removeEventListener?.(POPUP_BRIDGE_TOGGLE_EVENT, syncStatusBar);
+            globalObject.removeEventListener?.('storage', onStatusBarStorage);
+        } catch (error) { /* */ }
+    };
+    syncStatusBar();
     // 状态栏关闭时阅读器直接丢弃；开启时把好感、成长、阶段变化接到现有飘字。
-    state.statsFxOff = events.on('igs:stats-fx', (fx) => { try { app.igsUi && typeof app.igsUi.playStatsFeedback === 'function' && app.igsUi.playStatsFeedback(fx); } catch (error) { /* 反馈出错不影响结算 */ } });
+    state.statsFxOff = events.on('igs:stats-fx', (fx) => { try { popupBridge.emit('stats-fx', { fx }); } catch (error) { /* */ } try { app.igsUi && typeof app.igsUi.playStatsFeedback === 'function' && app.igsUi.playStatsFeedback(fx); } catch (error) { /* 反馈出错不影响结算 */ } });
     // 随身系统（Origin 系统 原作 vicliaaa，经授权移植）：总开关默认关，关着时不挂任何监听。
     const originRuntime = createOriginRuntime({
         getContext: resolveTavernContext,
@@ -1623,6 +1714,11 @@ export function bootstrapIGS(options = {}) {
             readerSettings.feedFx.mentioned = mentionedFeedPlatforms(feedContext);
             readerSettings.feedFx.peekHint = hasFeedPeekHint(feedContext);
         }
+        // 隐藏模式（只用数值系统）：不给模型发场景、立绘、演出、战斗等 IGS 标签提示词；数值系统的提示词走自己的通道，不受影响。
+        if (isPopupBridgeOn(globalObject)) {
+            promptInjector.clear();
+            return { ok: true, reason: 'hidden-mode' };
+        }
         const sceneOn = Boolean(sceneAssets && sceneAssets.enabled && scenePromptRuleEnabled(sceneAssets) && sceneAssets.promptRule);
         const entries = sceneAssets && sceneAssets.promptEntries;
         const triggers = resolvePromptTriggers({ ...promptContext, entries });
@@ -1893,6 +1989,7 @@ export function bootstrapIGS(options = {}) {
         close(() => combatServices.dispose?.());
         close(() => state.statsSettingsOff?.());
         close(() => state.statsFxOff?.());
+        close(() => state.statusBarOff?.());
         close(() => app.statsRuntime?.destroy());
         close(() => statsModelRoute.dispose());
         close(() => state.originSettingsOff?.());
@@ -2069,10 +2166,18 @@ function mergeInitialConfig(explicitConfig, legacyIgs) {
 }
 
 function cloneData(value) {
-    if (value == null) return value;
-    if (Array.isArray(value)) return value.map(cloneData);
-    if (typeof value === 'object') {
-        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cloneData(item)]));
+    if (value == null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+        const len = value.length;
+        const out = new Array(len);
+        for (let i = 0; i < len; i++) out[i] = cloneData(value[i]);
+        return out;
     }
-    return value;
+    const out = {};
+    for (const key in value) {
+        if (Object.prototype.hasOwnProperty.call(value, key)) {
+            out[key] = cloneData(value[key]);
+        }
+    }
+    return out;
 }

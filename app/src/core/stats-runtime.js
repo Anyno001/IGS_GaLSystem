@@ -54,9 +54,10 @@ import {
     buildHeroSkillRequest, buildStartRelationRequest, parseBackfillReply, parseHeroSkillReply, parseSheetReply, parseStartRelationReply, sheetAttributeInput, sheetFromTiers, SKILL_TIERS, bandValue,
 } from '../scene/stats/stat-sheets.js';
 import { parseDiceCommand } from '../choices/dice-check.js';
-import { CURRENCY_CATEGORY, CURRENCY_DESCRIPTION, currencyBalanceOf, normalizeCurrencyConfig, normalizeCurrencyRecord, normalizeCurrencySettlement } from '../scene/stats/stat-currency.js';
+import { CURRENCY_CATEGORY, CURRENCY_DESCRIPTION, CURRENCY_INITIAL_FACTOR, currencyBalanceOf, normalizeCurrencyConfig, normalizeCurrencyRecord, normalizeCurrencySettlement } from '../scene/stats/stat-currency.js';
 import { buildHeroInitRequest, describeHeroInitFailure, heroInitRequestFailure, parseHeroInitReply } from '../scene/stats/stat-hero-init.js';
-import { currencyEditRecord, normalizeCurrencyEditInput } from '../scene/stats/stat-currency-edit.js';
+import { currencyEditRecord, currencyRevision, normalizeCurrencyEdit, normalizeCurrencyEditInput } from '../scene/stats/stat-currency-edit.js';
+import { createCurrencyConfigStore, overlayCurrency } from '../scene/stats/currency-config-store.js';
 import { createCurrencyEditIntents } from '../storage/currency-edit-intents.js';
 import { createHeroInitIntents } from '../storage/hero-init-intents.js';
 import { createCurrencyEditor } from './stats-currency-edit.js';
@@ -179,7 +180,7 @@ function settleSeed(chatId, ordinal, swipe, kind = 'settle') {
 export function createStatsRuntime({
     getContext, readSettings, resolveCharacter, isNsfw = () => false, presentOf = null, onChange = () => {}, onBuildPolicyChange = () => {},
     worldRoles = null, getPushClient = () => null, pushOptions = {}, isBackground = () => false, getBackgroundRequest = () => null, generationIdentity = () => null, generationRoute = () => null,
-    describePeople = null, readSheetContext = null, sheetStore = null, onCheck = () => {}, onNotices = () => {}, resumeReply = null, worldviewOf = () => '',
+    describePeople = null, readSheetContext = null, sheetStore = null, favorOnly = () => false, onCheck = () => {}, onNotices = () => {}, resumeReply = null, worldviewOf = () => '',
     attributeAccess = null, combatSource = () => null, statsTables = () => null, combatPrompt = () => null, combatEnabled = () => false,
     // 剧情货币所在的物品表读写口（createInventoryTables 的产物：read / changeQuantities）。
     currencyInventory = () => null, pointsExchange = () => null, currencyEditStorage = null,
@@ -197,6 +198,8 @@ export function createStatsRuntime({
     traitCodexStore = null,
     // 来源过滤配置读取函数：用于判断当前最新楼层是否存在可见的 IGS 格式标签。
     sourceFilter = () => undefined,
+    // 当前聊天元数据 { data, save, verify? }：剧情货币配置以这里为准；缺省时退回只存数值表。
+    chatMetadata = () => null,
 } = {}) {
     const store = createChatStatsStore(getContext);
     let ledger = null;
@@ -261,6 +264,33 @@ export function createStatsRuntime({
     const ctx = () => { try { return getContext(); } catch (error) { return null; } };
     const messages = (c) => (c && Array.isArray(c.chat) ? c.chat : []);
     const diag = (code, extra = {}) => { diagnostics.push({ code, ...extra }); if (diagnostics.length > DIAG_MAX) diagnostics.shift(); };
+    const currencyMeta = createCurrencyConfigStore({ metadata: chatMetadata, chatId: () => chatIdOf(ctx()) });
+    let currencyMigrating = '';
+    // 数值日志合并结果叠加元数据里的货币配置；旧聊天元数据里还没有时，把表里的货币配置迁入一次。
+    function mergeLog(rows, options) {
+        const merged = mergeStatLog(rows, options);
+        const held = currencyMeta.read();
+        if (held.ok && !held.held && (merged.currency || merged.currencyEdit) && currencyMigrating !== options.chatId) {
+            const owner = options.chatId;
+            currencyMigrating = owner;
+            currencyMeta.put({ currency: merged.currency || null, edit: merged.currencyEdit || null }, { ifAbsent: true })
+                .then(result => { if (!result.ok) diag('stats-currency-meta-migrate-failed', { reason: result.reason }); })
+                .finally(() => { if (currencyMigrating === owner) currencyMigrating = ''; });
+        }
+        return overlayCurrency(merged, held, options.chatId);
+    }
+    // 内存里的货币配置与元数据不一致时写入元数据；返回写入承诺，无需写时返回 null。
+    function syncCurrencyMeta() {
+        const held = currencyMeta.read();
+        if (!held.ok || (!held.held && !currency && !currencyEdit)) return null;
+        const edit = normalizeCurrencyEdit(currencyEdit) || null;
+        if (held.held && currencyRevision(held.currency) === currencyRevision(currency)
+            && JSON.stringify(held.edit) === JSON.stringify(edit)) return null;
+        return currencyMeta.put({ currency, edit }).then(result => {
+            if (!result.ok && result.reason !== 'request-stale') diag('stats-currency-meta-save-failed', { reason: result.reason });
+            return result;
+        });
+    }
     // 同一事件内战斗开关只取一次（规格 §6）：事件入口 inEvent() 记下，出口清掉；事件之外每次现取。
     const combatOn = () => {
         if (eventCombat !== null) return eventCombat;
@@ -291,7 +321,7 @@ export function createStatsRuntime({
         onSlow: job => {
             if (VISIBLE_BUSY_TASKS.has(job.key)) {
                 if (job.key === 'hero-skills' && notices.get('hero-skills')?.kind !== 'busy') return;
-                setNotice(job.key, { kind: 'busy', text: '仍在等待同一次模型请求，请勿重复提交', slow: true });
+                setNotice(job.key, { kind: 'busy', text: '模型仍在处理本次请求，请稍候，无需重复提交', slow: true });
             } else {
                 diag('stats-generation-slow', { key: job.key });
             }
@@ -421,6 +451,15 @@ export function createStatsRuntime({
     }
 
     async function currencySaved(saved, record, alive) {
+        // 货币配置以元数据为准：等元数据落盘后核对，表只是镜像，镜像写失败下次差分再补。
+        if (!record && currencyMeta.writable()) {
+            try { if (saved) await saved; } catch { /* 镜像写入失败不影响配置 */ }
+            await currencyMeta.settled();
+            if (!alive()) return { ok: false, reason: 'request-stale' };
+            const held = currencyMeta.read();
+            return held.ok && held.held && currencyRevision(held.currency) === currencyRevision(currency)
+                ? { ok: true } : { ok: false, reason: 'stats-currency-save-unverified' };
+        }
         if (saved) await saved;
         if (!alive()) return { ok: false, reason: 'request-stale' };
         const t = tables();
@@ -428,7 +467,7 @@ export function createStatsRuntime({
         if (!read?.ok || !Array.isArray(read.stats)) return { ok: false, reason: 'stats-currency-save-unverified' };
         if (record) return read.stats.some((row) => row.id === record.id && JSON.stringify(row.payload) === JSON.stringify(record.payload))
             ? { ok: true } : { ok: false, reason: 'stats-currency-save-unverified' };
-        const restored = mergeStatLog(read.stats, { chatId: chatIdOf(ctx()), chat: messages(ctx()) });
+        const restored = mergeLog(read.stats, { chatId: chatIdOf(ctx()), chat: messages(ctx()) });
         return JSON.stringify(restored.currency) === JSON.stringify(currency)
             ? { ok: true } : { ok: false, reason: 'stats-currency-save-unverified' };
     }
@@ -682,11 +721,13 @@ export function createStatsRuntime({
         }
         if (!Array.isArray(rows.stats) || rows.layoutPending) {
             if (allowMissing) {
-                return { ok: true, layout: rows.layout === 'v2' ? 'v2' : 'legacy', currency: null, tableMissing: true };
+                const held = currencyMeta.read();
+                if (held.ok && held.held) currency = held.currency;
+                return { ok: true, layout: rows.layout === 'v2' ? 'v2' : 'legacy', currency: held.ok && held.held ? currency : null, tableMissing: true };
             }
             return { ok: false, stage: 'read', reason: rows.reason || 'stats-log-read-failed' };
         }
-        const merged = mergeStatLog(rows.stats, { chatId: chatIdOf(ctx()), chat: messages(ctx()) });
+        const merged = mergeLog(rows.stats, { chatId: chatIdOf(ctx()), chat: messages(ctx()) });
         if (merged.currencyEditError) return { ok: false, stage: 'edit', reason: merged.currencyEditError };
         currency = merged.currency || null;
         currencyEdit = merged.currencyEdit || null;
@@ -752,7 +793,7 @@ export function createStatsRuntime({
     }
 
     // 主角统一初始化（P4）：先恢复未完成意图；若未决定自动/手填则等待玩家选择；否则读取权威六维、擅长技能、初始特质与货币判定缺项，全缺一次请求、部分已有只补缺项，分阶段保存并读回确认。
-    function ensureHeroInit({ force = false, requireBio = false, includeSkills = false } = {}) {
+    function ensureHeroInit({ force = false, requireBio = false, includeSkills = false, manualCurrency = null } = {}) {
         const hasAttr = Boolean(attributeAccess);
         const hasInv = Boolean(inventoryOf());
         if (!active() || (!hasAttr && !hasInv)) return null;
@@ -796,7 +837,7 @@ export function createStatsRuntime({
             job.slow = slow;
             currencyProgress = { stage, reason: '', slow };
             const text = stage === 'request'
-                ? (slow ? '主角初始化仍在处理中，正在等待同一次请求' : '正在初始化主角数值与剧情货币')
+                ? (slow ? '主角初始化仍在处理中，请稍候，无需重复提交' : '正在初始化主角数值与剧情货币')
                 : stage === 'attributes' ? '正在保存主角六维'
                 : stage === 'recover' ? '正在恢复主角初始化'
                 : '正在确认剧情货币';
@@ -1019,6 +1060,20 @@ export function createStatsRuntime({
                     return recoverCurrencyWrites(alive);
                 }
                 return { ok: true };
+            }
+            if (manualCurrency && needCurrency) {
+                const createdAt = Date.now();
+                const operationId = `hi-${hash32(JSON.stringify({ chatId, createdAt, currency: manualCurrency })).toString(36)}`;
+                const manualIntent = {
+                    version: 1, chatId, layout, operationId, stage: 'result-saved',
+                    needAttributes: false, needCurrency: true, needSkills: false, needTraits: false, hasTraits: false,
+                    attributes: null, attributeRecordId: null,
+                    currency: { ...manualCurrency.config, initial: manualCurrency.initial },
+                    skills: null, traits: null, bio: '', seed: null, createdAt,
+                };
+                const savedManual = heroInitIntents.save(chatId, manualIntent);
+                if (!savedManual.ok) return { ok: false, stage: 'result-saved', reason: savedManual.reason };
+                return commitIntent(manualIntent);
             }
             const request = requester();
             if (!request) return { ok: false, stage: 'request', reason: 'stats-no-model' };
@@ -1339,6 +1394,7 @@ export function createStatsRuntime({
     const onTableFillStart = () => {
         closeFillWindow();
         fillOpen = true;
+        try { getPushClient()?.markTableFillStarted?.(); } catch { /* */ }
         // 兜底超时也留余波：慢填表在超时后才到的更新仍按 AI 填表处理（宁可盖回，不误采纳）。
         fillTimer = setTimeout(() => { fillTimer = null; fillOpen = false; fillGraceUntil = Date.now() + FILL_GRACE; }, FILL_WINDOW_MAX);
     };
@@ -1450,6 +1506,7 @@ export function createStatsRuntime({
             }
             return;
         }
+        try { getPushClient()?.markTableUpdated?.(liveData !== undefined ? liveData : data); } catch { /* */ }
         const waitingState = [
             'combat-table-not-ready', 'combat-table-runtime-not-ready', 'not-ready', 'missing-api',
             'igs-layout-conflict', 'igs-layout-unconfirmed',
@@ -1554,7 +1611,7 @@ export function createStatsRuntime({
     const cacheKey = (t) => `${chatIdOf(ctx())}|${t && t.version !== undefined ? `v${t.version}` : `w${writes}`}`;
 
     const currencyEditor = createCurrencyEditor({
-        tables: () => tables(), inventory: inventoryOf, intents: editIntents,
+        tables: () => tables(), inventory: inventoryOf, intents: editIntents, meta: currencyMeta, merge: mergeLog,
         chatId: () => chatIdOf(ctx()), chat: () => messages(ctx()),
         adopt: merged => {
             currency = merged.currency || null;
@@ -1625,13 +1682,13 @@ export function createStatsRuntime({
         loadedKey = cacheKey(t);
         const c = ctx();
         if (Array.isArray(rows.stats)) {
-            const merged = mergeStatLog(rows.stats, { chatId, chat: messages(c) });
+            const merged = mergeLog(rows.stats, { chatId, chat: messages(c) });
             merged.diagnostics.forEach((d) => diag(d.code, d));
             if (merged.ledger) { adopt(merged); captureHeroBaseSnapshot(); return; }
         }
         // 表里没有本聊天的记录：旧版整体快照（igs_stats）只在这里导入一次。
         if (read.raw) {
-            if (importFailure && importFailure.chatId === chatId) { unavailable = importFailure.reason; setNotice('import', { kind: 'info', text: `旧数值存档导入失败：${importFailure.reason}` }); return; }
+            if (importFailure && importFailure.chatId === chatId) { unavailable = importFailure.reason; setNotice('import', { kind: 'info', text: `旧数值存档导入失败：${describeStatsReason(importFailure.reason)}` }); return; }
             importLegacy(read.raw, t, !Array.isArray(rows.stats));
         }
     }
@@ -1699,10 +1756,44 @@ export function createStatsRuntime({
         importJob = job;
     }
 
+    const STATS_REASON_LABELS = Object.freeze({
+        'stats-generation-save-unverified': '保存结果暂未确认',
+        'stats-generation-save-pending': '尚有未完成的保存记录',
+        'stats-generation-conflict': '生成期间档案已变动',
+        'stats-generation-log-conflict': '保存记录与当前数据库不一致',
+        'stats-generation-record-conflict': '生成记录发生冲突',
+        'stats-log-read-failed': '数据库读取失败',
+        'stats-log-write-failed': '数据库写入失败',
+        'stats-log-write-threw': '数据库写入异常',
+        'stats-log-create-failed': '数据表创建失败',
+        'stats-import-write-failed': '旧存档写入失败',
+        'stats-import-readback-failed': '旧存档校验失败',
+        'stats-import-threw': '旧存档导入异常',
+        'stats-no-model': '尚未配置可用的备用模型',
+        'no-model': '尚未配置可用的备用模型',
+        'stats-sheet-context-failed': '角色资料读取失败',
+        'stats-sheet-request-failed': '备用模型请求失败',
+        'stats-hero-skills-request-failed': '备用模型请求失败',
+        'stats-hero-skills-unfinished': '生成意外中断',
+        'stats-npc-coc-unfinished': '生成意外中断',
+        'request-timeout': '请求超时',
+        'igs-layout-unconfirmed': '当前聊天数据表尚未就绪',
+        'combat-table-missing': '数据表暂不可用',
+        'combat-table-not-ready': '数据表暂不可用',
+        'stats-attribute-save-pending': '上次属性修改尚未确认',
+        'stats-attribute-conflict': '属性已被其他操作修改',
+    });
+    function describeStatsReason(reason) {
+        const raw = String(reason || '').trim();
+        if (!raw) return '请稍后重试';
+        if (Object.hasOwn(STATS_REASON_LABELS, raw)) return STATS_REASON_LABELS[raw];
+        return /^[a-z0-9_.:-]+$/i.test(raw) ? '请稍后重试' : raw;
+    }
+
     function writeFailed(result) {
         const reason = (result && (result.reason || (result.rejected && result.rejected[0] && result.rejected[0].reason))) || 'stats-log-write-failed';
         diag('stats-log-write-failed', { reason });
-        setNotice('save', { kind: 'info', text: `数值记录未写入数据库：${reason}` });
+        setNotice('save', { kind: 'info', text: `数值记录未能写入数据库：${describeStatsReason(reason)}` });
         // 失败后以表里实际内容为准，下次差分才不会漏记。
         const t = tables();
         const rows = t.ok ? t.read({ kinds: ['stats'] }) : null;
@@ -1744,6 +1835,7 @@ export function createStatsRuntime({
     function persist(extra = [], options = {}) {
         if (!ledger || blocked || unavailable) return options.generation
             ? Promise.resolve({ ok: false, reason: blocked || unavailable || 'stats-no-ledger' }) : null;
+        syncCurrencyMeta();
         const held = generationSave.pending();
         if (!held.ok || (held.intent && options.generation)) return Promise.resolve(held.ok
             ? { ok: false, reason: 'stats-generation-save-pending' } : held);
@@ -1773,7 +1865,12 @@ export function createStatsRuntime({
         const chatId = inflightChat;
         const ownerAlive = generationTasks.lease();
         const shouldStart = () => ownerAlive() && (!options.shouldStart || options.shouldStart() === true);
+        const prevTail = tail;
+        const waitGeneration = generationCommitActive > 0 ? generationCommitTail : null;
         const runWrite = async () => {
+            // 串行等待已排队的生成提交与前序落盘，避免非生成 persist() 抢先写入同一槽位导致 stats-generation-log-conflict。
+            if (waitGeneration) await waitGeneration;
+            await prevTail;
             for (let attempt = 0; attempt < 2; attempt += 1) {
                 if (!shouldStart()) return { ok: false, reason: 'request-stale' };
                 t.invalidate?.();
@@ -1791,9 +1888,15 @@ export function createStatsRuntime({
                     }
                 }
                 // 若数值表已被角色卡覆盖清空，而本次原计划只是增量记录（缺少 init），自动补全为完整快照再落盘，防止写出残缺日志。
-                const payload = tableWiped && !records.some((r) => r && r.type === 'init')
+                let payload = tableWiped && !records.some((r) => r && r.type === 'init')
                     ? buildFullStatsRecords(extra, next, Date.now())
                     : records;
+                if (needInit && !tableWiped && Array.isArray(check.stats)
+                    && check.stats.some((r) => r && r.type === 'init')
+                    && !(Array.isArray(extra) && extra.some((r) => r && r.type === 'init'))) {
+                    payload = payload.slice(1);
+                }
+                if (!payload.length) return { ok: true, written: [], present: [], rejected: [], pending: [] };
                 const appended = await t.append(payload, { ...options, shouldStart });
                 if (appended?.ok === true) return appended;
                 if (attempt === 0 && shouldStart() && ['combat-table-missing', 'igs-layout-unconfirmed', 'combat-ledger-insert-failed', 'combat-ledger-write-unverified'].includes(appended?.reason)) {
@@ -1840,8 +1943,8 @@ export function createStatsRuntime({
         if (held.reason === 'stats-attribute-save-pending') {
             const owner = generationIdentity();
             setNotice('attribute-save', { kind: 'recovery', chatId: chatIdOf(ctx()), generation: owner?.generation,
-                text: failure ? `属性尚未恢复：${failure}` : '上次属性修改尚未确认。',
-                actions: [['retry', '核对并恢复原修改']], operation: held.operation });
+                text: failure ? `属性修改尚未恢复：${describeStatsReason(failure)}` : '上次属性修改尚未确认，请点击恢复',
+                actions: [['retry', '核对并恢复修改']], operation: held.operation });
         } else if (notices.has('attribute-save')) setNotice('attribute-save', null);
     }
 
@@ -1851,10 +1954,11 @@ export function createStatsRuntime({
         const held = generationSave.pending();
         const retained = held.ok && Boolean(held.intent);
         setNotice('generation-save', result?.ok ? null : { kind: 'recovery',
-            text: result?.stage === 'read' ? `数值日志读取失败，已停止本次操作：${result.reason}`
-                : conflict ? `生成结果与当前档案冲突，已停止写入${retained ? '并保留原结果' : ''}：${result.reason}`
-                : `生成结果保存未完成：${result?.reason || 'stats-generation-save-unverified'}`,
-            actions: retained ? [['retry', conflict ? '重新核对原结果' : '重试保存']]
+            text: result?.stage === 'read' ? `数值日志读取失败，已停止本次操作：${describeStatsReason(result.reason)}`
+                : conflict ? `生成结果与当前档案冲突，已停止写入${retained ? '并保留原结果' : ''}：${describeStatsReason(result.reason)}`
+                : `生成结果保存未完成：${describeStatsReason(result?.reason || 'stats-generation-save-unverified')}`,
+            actions: retained
+                ? [['retry', conflict ? '重新核对原结果' : '重试保存'], ['discard', '放弃原结果']]
                 : [['dismiss', '知道了']] });
     }
     function stageGeneration(task, apply) {
@@ -1983,7 +2087,7 @@ export function createStatsRuntime({
                         notified: catalog.notified || [], queue: catalog.queue || {},
                         baseline: new Map(baseline),
                     };
-                    const merged = mergeStatLog(result.rows, { chatId: chatIdOf(ctx()), chat: messages(ctx()) });
+                    const merged = mergeLog(result.rows, { chatId: chatIdOf(ctx()), chat: messages(ctx()) });
                     task.check();
                     adopt(merged);
                     const restoreKey = (key) => {
@@ -2089,6 +2193,25 @@ export function createStatsRuntime({
             task.check();
             return result;
         });
+    }
+    function discardGenerationSave() {
+        if (generationCommitActive > 0 || generationTasks.get('generation-save')) {
+            return { ok: false, reason: 'stats-generation-save-busy' };
+        }
+        const res = generationSave.discard(() => !disposed && Boolean(chatIdOf(ctx())));
+        if (!res.ok) {
+            generationSaveNotice(res);
+            return res;
+        }
+        setNotice('generation-save', null);
+        diag('stats-generation-save-discarded', { id: res.id || '', key: res.key || '' });
+        if (settings().enabled && !generating) {
+            loadedKey = '';
+            ensureLoaded(true);
+            if (ledger) onChange(currentStatsState(ledger), null);
+            refreshOnboarding();
+        }
+        return res;
     }
     function pendingGenerationSave(forKey = '', onRecovered = null) {
         if (generationCommitActive > 0) return null;
@@ -2528,6 +2651,7 @@ export function createStatsRuntime({
         const fromCombat = combat && combat.check ? { ...combat.check, actors: (combat.check.actors || []).filter((a) => a && !skip.has(a.name) && !isHero(a.name)) } : null;
         const dice = coc ? null : mergeCheckInputs(own, fromCombat);
         const prompt = buildStatsPrompt(state, {
+            favorOnly: favorOnly() === true,
             walletExtra: combatPoints(), currency: currencySnapshot(), present: names, shortfall: flags.shortfall, dateRegex: s.dateRegex, mandates: mandatesFromFlags(flags, state.protagonist.bars, { fame: catalog.fameBars.length > 0 }), vitals, fameBars: catalog.fameBars, statusCat: { statuses: catalog.statuses },
             worlds: worldsNow(), nsfw: isNsfw(), intimacyGate: s.intimacyGate, intimateCost: s.intimateCost, forcedNames: catalog.intimacyForced, prompts: s.prompts, check: g.check || g.display || null, stageText: s.stageText, stageTextPlatonic: s.stageTextPlatonic, traits: catalog.traits, romanceSeen: catalog.romanceSeen,
             heroNotes: s.heroNotePrompt && !s.heroFeelings ? catalog.heroNotes : null, heroFeelings: s.heroFeelings === true,
@@ -2705,10 +2829,13 @@ export function createStatsRuntime({
         return generationTasks.start('initial-traits', async job => {
             reviewing = job;
             try {
+            await tail;
+            job.check();
             let total = 0;
             const names = pendingInitial(manual);
             if (!names.length) return { ok: true, applied: 0, filled, asked: 0 };
             for (let i = 0; i < names.length; i += SHEET_BATCH_MAX) {
+                await tail;
                 job.check();
                 job.revision = JSON.stringify(catalog);
                 const batch = names.slice(i, i + SHEET_BATCH_MAX);
@@ -2798,6 +2925,7 @@ export function createStatsRuntime({
             reviewing = job;
             try {
             for (let i = 0; i < all.length; i += SHEET_BATCH_MAX) {
+                await tail;
                 job.check();
                 const r = await runTraitReviewBatch(all.slice(i, i + SHEET_BATCH_MAX), messageId, job);
                 job.check();
@@ -3113,7 +3241,25 @@ export function createStatsRuntime({
         return null;
     }
 
-    function onFinished() {
+    function notifyHostFillHandoff() {
+        try { getPushClient()?.noteGenerationEnded?.(); } catch { /* */ }
+        try {
+            const raw = statsTables ? statsTables() : null;
+            raw?.noteGenerationEnded?.();
+            raw?.client?.noteGenerationEnded?.();
+        } catch { /* */ }
+    }
+
+    function clearHostFillHandoff() {
+        try { getPushClient()?.clearGenerationHandoff?.(); } catch { /* */ }
+        try {
+            const raw = statsTables ? statsTables() : null;
+            raw?.clearGenerationHandoff?.();
+            raw?.client?.clearGenerationHandoff?.();
+        } catch { /* */ }
+    }
+
+    function onFinished({ ended = true } = {}) {
         if (background()) return;
         const g = generating;
         generating = null;
@@ -3124,6 +3270,8 @@ export function createStatsRuntime({
         pendingCardOverwriteRestore = false;
         clearPrompt();
         const latestAi = latestAiFloor(cNow);
+        // 真实正文回复落地瞬间先记录短暂让路窗口，让数据库插件 MESSAGE_RECEIVED 排队的自动填表先入队。
+        if (ended && latestAi) notifyHostFillHandoff();
         if (!active() && settings().enabled && latestFloorHasVisibleIgsTag()) {
             autoEnable();
             if (!g) {
@@ -3219,6 +3367,7 @@ export function createStatsRuntime({
     }
 
     function onChatChanged() {
+        clearHostFillHandoff();
         awaitingTableReload = false;
         sameChatTableCleared = false;
         pendingCardOverwriteRestore = false;
@@ -3272,8 +3421,8 @@ export function createStatsRuntime({
             offs.push(() => (typeof source.removeListener === 'function' ? source.removeListener(name, wrapped) : source.off && source.off(name, wrapped)));
         };
         bind(types.GENERATION_STARTED, onStarted);
-        bind(types.GENERATION_ENDED, onFinished);
-        bind(types.GENERATION_STOPPED, onFinished);
+        bind(types.GENERATION_ENDED, () => onFinished({ ended: true }));
+        bind(types.GENERATION_STOPPED, () => onFinished({ ended: false }));
         bind(types.MESSAGE_SWIPED, onSwiped);
         bind(types.MESSAGE_DELETED, onDeleted);
         bind(types.MESSAGE_UPDATED, onUpdated);
@@ -3671,7 +3820,7 @@ export function createStatsRuntime({
         if (!IS_COC(engineOf())) return Promise.resolve({ ok: false, reason: 'ruleset', created: [], skipped: [] });
         const request = requester();
         if (!request) {
-            setNotice('npc-coc', { kind: 'sheets', text: '生成调查员档需要可用的辅助模型（自动插图设置里的写词模型）', actions: [['dismiss', '知道了']] });
+            setNotice('npc-coc', { kind: 'sheets', text: '生成调查员档需要先在「API 配置 › 备用模型」配置好备用模型', actions: [['dismiss', '知道了']] });
             return Promise.resolve({ ok: false, reason: 'no-model', created: [], skipped: [] });
         }
         setNotice('npc-coc', { kind: 'busy', text: `正在${label}` });
@@ -3683,14 +3832,14 @@ export function createStatsRuntime({
             const fail = (reason) => {
                 failure = reason;
                 diag(reason);
-                setNotice('npc-coc', { kind: 'sheets', text: `${label}失败（${reason}），可重试`, actions: [['dismiss', '知道了']] });
+                setNotice('npc-coc', { kind: 'sheets', text: `${label}失败（${describeStatsReason(reason)}），可重试`, actions: [['dismiss', '知道了']] });
                 return { ok: false, reason, created, skipped };
             };
             job.onFinish(() => {
                 if (job.alive() && notices.get('npc-coc')?.kind === 'busy') {
                     const code = failure || 'stats-npc-coc-unfinished';
                     diag(code);
-                    setNotice('npc-coc', { kind: 'sheets', text: `${label}未完成（${code}），可重试`, actions: [['dismiss', '知道了']] });
+                    setNotice('npc-coc', { kind: 'sheets', text: `${label}未完成（${describeStatsReason(code)}），可重试`, actions: [['dismiss', '知道了']] });
                 }
             });
             try {
@@ -3915,7 +4064,13 @@ export function createStatsRuntime({
         if (job) {
             const route = generationRoute();
             job.guard(() => generationRoute() === route);
-            const held = generationCommitActive > 0 ? { ok: true, intent: null } : generationSave.pending();
+            while (generationCommitActive > 0) {
+                await generationCommitTail;
+                job.check();
+            }
+            await tail;
+            job.check();
+            const held = generationSave.pending();
             const source = !held.ok || held.intent
                 ? { ok: false, reason: held.reason || 'stats-generation-save-pending', stage: 'save' }
                 : generationSave.read(null, job.alive);
@@ -3982,7 +4137,7 @@ export function createStatsRuntime({
         if (!active()) return Promise.resolve({ ok: false, reason: 'stats-inactive' });
         const request = requester();
         if (!request) {
-            setNotice('sheets', { kind: 'sheets', text: '生成数值需要可用的辅助模型（自动插图设置里的写词模型）', actions: [['dismiss', '知道了']] });
+            setNotice('sheets', { kind: 'sheets', text: '生成数值需要先在「API 配置 › 备用模型」配置好备用模型', actions: [['dismiss', '知道了']] });
             return Promise.resolve({ ok: false, reason: 'stats-no-model' });
         }
         if (generating) {
@@ -4046,7 +4201,7 @@ export function createStatsRuntime({
             // 重新生成只取代发起时已确认的手改；之后保存的手改 ID 不同，不会被迟到结果撤掉。
             const replaced = supersede ? manualBaseIds(targets) : { ok: true, ids: {} };
             if (!replaced.ok) {
-                setNotice('sheets', { kind: 'sheets', text: `属性档读取失败（${replaced.reason || 'unknown'}），未发送请求，可重试`, actions: [['generate', '重试'], ['dismiss', '稍后']] });
+                setNotice('sheets', { kind: 'sheets', text: `属性档读取失败（${describeStatsReason(replaced.reason)}），未发送请求，可重试`, actions: [['generate', '重试'], ['dismiss', '稍后']] });
                 return replaced;
             }
             const protagonists = targets.filter(isHero);
@@ -4069,7 +4224,7 @@ export function createStatsRuntime({
                 if (!resolved || resolved.ok === false) {
                     const reason = resolved?.reason || 'stats-sheet-context-failed';
                     diag(reason);
-                    setNotice('sheets', { kind: 'sheets', text: `生成数值所需的上下文读取失败（${reason}），未发送请求，可重试`, actions: [['generate', '重试'], ['dismiss', '稍后']] });
+                    setNotice('sheets', { kind: 'sheets', text: `生成数值所需的角色资料读取失败（${describeStatsReason(reason)}），未发送请求，可重试`, actions: [['generate', '重试'], ['dismiss', '稍后']] });
                     return { ok: false, reason };
                 }
                 context = { ...context, ...resolved };
@@ -4094,7 +4249,7 @@ export function createStatsRuntime({
             if (!parsed || !parsed.ok) {
                 const reason = parsed ? parsed.reason : 'stats-sheet-request-failed';
                 diag(reason);
-                setNotice('sheets', { kind: 'sheets', text: `生成数值失败（${reason}），可重试`, actions: [['generate', '重试'], ['dismiss', '稍后']] });
+                setNotice('sheets', { kind: 'sheets', text: `生成数值失败（${describeStatsReason(reason)}），可重试`, actions: [['generate', '重试'], ['dismiss', '稍后']] });
                 return { ok: false, reason };
             }
             (parsed.diagnostics || []).forEach((d) => diag(d.code, d));
@@ -4184,6 +4339,8 @@ export function createStatsRuntime({
         const npcs = Object.keys(catalog.sheets).filter((n) => !isHero(n)).slice(0, SHEET_BATCH_MAX - 1);
         const chatSeed = chatIdOf(ctx());
         return generationTasks.start('backfill', async job => {
+            await tail;
+            job.check();
             job.revision = JSON.stringify(catalog);
             let people;
             try { people = typeof describePeople === 'function' ? await describeWithHero([...npcs, PROTAGONIST]) : [...npcs, PROTAGONIST].map((name) => ({ name, summary: '' })); }
@@ -4251,7 +4408,7 @@ export function createStatsRuntime({
         if ((hasLearnedHeroSkill() || catalog.heroSkillsManual === true) && !overwrite) return Promise.resolve({ ok: false, reason: 'needs-confirm' });
         const request = requester();
         if (!request) {
-            setNotice('hero-skills', { kind: 'onboarding', order: 2, retry: true, text: '生成主角擅长技能需要可用的辅助模型（自动插图设置里的写词模型）', actions: [['later', '知道了']] });
+            setNotice('hero-skills', { kind: 'onboarding', order: 2, retry: true, text: '生成主角擅长技能需要先在「API 配置 › 备用模型」配置好备用模型', actions: [['later', '知道了']] });
             return Promise.resolve({ ok: false, reason: 'stats-no-model' });
         }
         const chatId = chatIdOf(ctx());
@@ -4289,7 +4446,7 @@ export function createStatsRuntime({
                     const code = failureReason || 'stats-hero-skills-unfinished';
                     diag(code);
                     try { console.warn('[IGS 数值] 主角擅长技能生成未完成：', code); } catch { /* */ }
-                    setNotice('hero-skills', { kind: 'onboarding', order: 2, retry: true, text: `主角擅长技能生成未完成（${code}），可重试`, actions: [['assign', '重试'], ['later', '稍后']] });
+                    setNotice('hero-skills', { kind: 'onboarding', order: 2, retry: true, text: `主角擅长技能生成未完成（${describeStatsReason(code)}），可重试`, actions: [['assign', '重试'], ['later', '稍后']] });
                 }
             });
             try {
@@ -4339,7 +4496,7 @@ export function createStatsRuntime({
                 const reason = parsed ? parsed.reason : 'stats-hero-skills-request-failed';
                 diag(reason);
                 try { console.warn('[IGS 数值] 主角擅长技能生成失败：', reason); } catch { /* */ }
-                setNotice('hero-skills', { kind: 'onboarding', order: 2, retry: true, text: `主角擅长技能生成失败（${reason}），可重试`, actions: [['assign', '重试'], ['later', '稍后']] });
+                setNotice('hero-skills', { kind: 'onboarding', order: 2, retry: true, text: `主角擅长技能生成失败（${describeStatsReason(reason)}），可重试`, actions: [['assign', '重试'], ['later', '稍后']] });
                 return { ok: false, reason };
             }
             const res = await stageGeneration(job, () => {
@@ -4610,6 +4767,7 @@ export function createStatsRuntime({
             });
         }
         if (id === 'generation-save' && action === 'retry') return retryGenerationSave();
+        if (id === 'generation-save' && action === 'discard') return discardGenerationSave();
         if (id === 'npc-policy' && (action === 'auto' || action === 'per-npc')) return setNpcPolicy(action);
         if (id === 'npc-ask' && (action === 'generate' || action === 'defer')) {
             const name = String(n.name || '');
@@ -4891,6 +5049,15 @@ export function createStatsRuntime({
         if (op === 'set-worlds') return setWorlds(payload && payload.worlds);
         if (op === 'money-config-read') return readCurrencyConfig();
         if (op === 'money-config') return setCurrencyConfig(payload);
+        if (op === 'money-config-manual') {
+            const config = normalizeCurrencyConfig({ name: payload?.name, table: payload?.table, rate: payload?.rate });
+            const initial = Number(payload?.initial);
+            if (!config || !Number.isSafeInteger(initial) || initial < 0 || initial > config.table.巨额 * CURRENCY_INITIAL_FACTOR)
+                return { ok: false, stage: 'edit', reason: 'stats-currency-config-invalid' };
+            if (currency) return { ok: false, stage: 'edit', reason: 'stats-currency-edit-conflict' };
+            return ensureHeroInit({ force: true, manualCurrency: { config, initial } })
+                || { ok: false, stage: 'edit', reason: 'stats-currency-no-inventory' };
+        }
         if (op === 'expenses-read') return { ok: true, expenses: catalog.expenses.map((e) => ({ ...e })) };
         if (op === 'expenses-set') { catalog = sanitizeCatalog({ ...catalog, expenses: payload && payload.expenses }); persist(); return { ok: true }; }
         if (op === 'money-set') return setMoneyBalance(name, payload && payload.value);
@@ -4996,7 +5163,7 @@ export function createStatsRuntime({
             if (!recovered.ok) { if (alive()) settleCurrencyNotice(recovered); return recovered; }
             const state = currencyEditor.read(alive);
             if (!state.ok) return state;
-            if (!currency?.seeded) return { ok: false, stage: 'edit', reason: 'stats-currency-unset' };
+            if (!currency) return { ok: false, stage: 'edit', reason: 'stats-currency-unset' };
             return { ok: true, config: { name: currency.name, table: { ...currency.table }, rate: currency.rate }, base: currencyEditor.baseOf(state) };
         });
     }

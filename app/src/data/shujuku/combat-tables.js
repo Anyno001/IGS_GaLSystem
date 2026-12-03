@@ -3,6 +3,13 @@
 // 与 v0.39 的差别只在读写路径：表读取按版本号缓存、解码按 sheet 惰性进行、flush 一批只读一次表。
 import { parseTables } from './table-parser.js';
 import { BATCH_WRITE_OPTIONS } from './client.js';
+import {
+    acquireHostFillGate,
+    clearHostGenerationHandoff,
+    isHostTableFillBusy,
+    noteHostGenerationEnded,
+    waitForHostTableFillIdle,
+} from './table-fill-gate.js';
 
 // 数据库插件必须提供的 5 个函数，缺任何一个都不能启用战斗扩展。
 export const COMBAT_TABLE_REQUIRED_API = Object.freeze([
@@ -274,12 +281,20 @@ const CALLBACK_SAFETY_TTL_MS = 60000;
 // 同一宿主 api 上的所有缓存客户端共用一个版本号：任一客户端写入、导入或收到插件事件，其余客户端的缓存同时作废。
 // 否则战斗表与其他持有独立客户端的模块并存时，一方写入后另一方在 TTL 窗口内读到旧数据。
 const sharedStates = new WeakMap();
-const detachedState = { version: 0 };
+const detachedState = { version: 0, snapshot: null };
 function sharedStateOf(api) {
     if (!api || typeof api !== 'object') return detachedState;
     let state = sharedStates.get(api);
-    if (!state) { state = { version: 0 }; sharedStates.set(api, state); }
+    if (!state) { state = { version: 0, snapshot: null }; sharedStates.set(api, state); }
     return state;
+}
+
+export function peekCachedTableExport(api, now = Date.now) {
+    if (!api || typeof api !== 'object') return null;
+    const state = sharedStates.get(api);
+    const snap = state && state.snapshot;
+    if (!snap || snap.version !== state.version || now() - snap.at >= snap.ttlMs) return null;
+    return snap.data;
 }
 
 // 导出结果是否可缓存：空对象表示数据库尚未载入，不缓存，载入后下一次读取立即生效。
@@ -295,9 +310,10 @@ export function createCachedTableClient({ api, now = Date.now, ttlMs = TABLE_CAC
     const shared = sharedStateOf(api);
     let entry = null; // { version, at, data, sheets, decoded: Map }
     let subscribed = false;
+    const releaseFillGate = acquireHostFillGate(api);
     const stats = { exports: 0, hits: 0, decodes: 0, invalidations: 0 };
 
-    const bump = () => { shared.version += 1; entry = null; stats.invalidations += 1; };
+    const bump = () => { shared.version += 1; shared.snapshot = null; entry = null; stats.invalidations += 1; };
     const onTableUpdated = () => bump();
 
     function subscribe() {
@@ -320,7 +336,15 @@ export function createCachedTableClient({ api, now = Date.now, ttlMs = TABLE_CAC
         } catch (error) {
             return { ok: false, reason: String((error && error.message) || 'read-failed') };
         }
-        entry = cacheable(data) ? { version: shared.version, at: now(), data, sheets: null, decoded: new Map() } : null;
+        const at = now();
+        if (cacheable(data)) {
+            entry = { version: shared.version, at, data, sheets: null, decoded: new Map() };
+            if (shared !== detachedState) {
+                shared.snapshot = { version: shared.version, at, ttlMs: subscribed ? CALLBACK_SAFETY_TTL_MS : ttlMs, data };
+            }
+        } else {
+            entry = null;
+        }
         return { ok: true, data };
     }
 
@@ -361,6 +385,7 @@ export function createCachedTableClient({ api, now = Date.now, ttlMs = TABLE_CAC
         readSheets,
         decodeKind,
         dispose() {
+            releaseFillGate();
             if (subscribed && api && typeof api.unregisterTableUpdateCallback === 'function') {
                 try { api.unregisterTableUpdateCallback(onTableUpdated); } catch { /* */ }
             }
@@ -441,6 +466,18 @@ export function createCachedTableClient({ api, now = Date.now, ttlMs = TABLE_CAC
         },
         unregisterCallback(callback) {
             if (api && typeof api.unregisterTableUpdateCallback === 'function') api.unregisterTableUpdateCallback(callback);
+        },
+        isTableFillBusy(options) {
+            return isHostTableFillBusy(api, { now, ...options });
+        },
+        waitForTableFillIdle(options) {
+            return waitForHostTableFillIdle(api, { now, ...options });
+        },
+        noteGenerationEnded(options) {
+            return noteHostGenerationEnded(api, { now, ...options });
+        },
+        clearGenerationHandoff() {
+            clearHostGenerationHandoff(api);
         },
     };
 }
@@ -577,18 +614,37 @@ export function createCombatTables({ api, cellMax = DEFAULT_COMBAT_CELL_MAX, cli
         return serial(async () => {
             const support = probe();
             if (!support.ok) return support;
+            let fillDefers = 0;
             for (let attempt = 0; attempt < 2; attempt += 1) {
                 if (!shouldStart()) return { ok: false, reason: 'request-stale' };
                 client.invalidate?.();
                 const rawRead = client.readTables();
                 if (!rawRead.ok) return { ok: false, reason: 'combat-table-read-failed', detail: rawRead.reason };
                 const liveRaw = rawRead.data;
-                if (!liveRaw || typeof liveRaw !== 'object' || !Object.keys(liveRaw).length) return { ok: false, reason: 'combat-table-not-ready' };
+                if (!liveRaw || typeof liveRaw !== 'object' || !Object.keys(liveRaw).length) {
+                    if (fillDefers < 2 && client.isTableFillBusy?.()) {
+                        fillDefers += 1;
+                        const settled = await client.waitForTableFillIdle({ shouldStart });
+                        if (!settled?.ok || !shouldStart()) return { ok: false, reason: 'request-stale' };
+                        attempt -= 1;
+                        continue;
+                    }
+                    return { ok: false, reason: 'combat-table-not-ready' };
+                }
                 const loaded = loadSheets(client);
                 if (!loaded.ok) return loaded;
                 const summary = summarizeSheets(client, loaded.sheets, [], specs);
                 const wanted = [...summary.missing, ...summary.optionalMissing].filter(kind => kinds.includes(kind));
                 if (!wanted.length) return { ok: true, created: [] };
+                // 确实需要建表（调用 importTemplateFromData）时，避让数据库正在进行或刚排队的自动填表，
+                // 等其完成后再重读最新活跃表与模板，避免与数据库首轮自动填表撞窗。
+                if (fillDefers < 2 && client.isTableFillBusy?.()) {
+                    fillDefers += 1;
+                    const settled = await client.waitForTableFillIdle({ shouldStart });
+                    if (!settled?.ok || !shouldStart()) return { ok: false, reason: 'request-stale' };
+                    attempt -= 1;
+                    continue;
+                }
                 const templateRead = client.getTableTemplate();
                 if (!templateRead.ok && templateRead.reason === 'missing-api') {
                     return { ok: false, reason: 'combat-table-template-unavailable', detail: templateRead.reason };
@@ -654,6 +710,11 @@ export function createCombatTables({ api, cellMax = DEFAULT_COMBAT_CELL_MAX, cli
             if (queue.length) {
                 const support = probe();
                 if (!support.ok) return { ...support, pending: pending() };
+                // 数据库自动/手动填表（含跨根 staging）进行中或刚进入让路窗口时延后写入，
+                // 避免并发 insertRow 改写目标楼层 V2 frame 触发 boundary 指纹冲突或 revision 竞争。
+                if (queue.some(requestStillValid) && client.isTableFillBusy?.()) {
+                    await client.waitForTableFillIdle({ shouldStart: () => queue.some(requestStillValid) });
+                }
                 writing = true;
                 try {
                     // 写前判重必须读新数据：缓存里的旧快照可能漏掉别处刚写入的同键记录，或掩盖当前的读取失败。

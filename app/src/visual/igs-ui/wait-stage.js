@@ -24,16 +24,16 @@ export const WAIT_STAGE_FALLBACK_LINES = Object.freeze([
     '故事还在路上…',
     '正在把这一幕写完…',
     '再等一下，就快写到了…',
-    '情节正往前挪…',
+    '故事正徐徐展开…',
     '正写得入神，别急…',
 ]);
 
 export const WAIT_STAGE_FAILURES = Object.freeze({
-    empty: { title: '正在恢复故事回复', text: '正在继续取得可阅读的正文，原输入已保留。' },
-    failed: { title: '正在恢复故事回复', text: '正在续接本次回复，已取得的正文和原输入已保留。' },
-    stopped: { title: '回复已停止', text: '这次生成被中止了，尚未切换到下一楼。' },
-    read: { title: '正在恢复回复读取', text: '正在继续读取本次回复，当前楼和已有正文已保留。' },
-    send: { title: '正在恢复消息发送', text: '正在续接原消息，输入内容已保留。' },
+    empty: { title: '正在重新获取回复', text: '正在尝试获取回复正文，你的输入已保留。' },
+    failed: { title: '正在重新获取回复', text: '正在重新连接本次回复，已读内容与你的输入均已保留。' },
+    stopped: { title: '回复已停止', text: '本次生成已中止，当前仍停留在这一楼。' },
+    read: { title: '正在重新读取回复', text: '正在重新读取本次回复，当前楼层与已有正文均已保留。' },
+    send: { title: '正在重新发送消息', text: '正在重新发送原消息，你的输入内容已保留。' },
 });
 
 function shuffle(list, random) {
@@ -68,11 +68,11 @@ export const WAIT_STAGE_STYLE_TEXT = `
 @keyframes igs-ws-out{0%{opacity:1;}100%{opacity:0;}}
 @keyframes igs-ws-rise{0%{opacity:0;transform:translateY(8px);}100%{opacity:1;transform:translateY(0);}}
 @keyframes igs-ws-pulse{0%,100%{opacity:.5;transform:scale(1);}50%{opacity:1;transform:scale(1.06);}}
-.igs-waitstage{position:relative;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;overflow:hidden;width:100%;height:100%;background:radial-gradient(ellipse at center,color-mix(in srgb,var(--igs-bar-plate,var(--igs-empty-bg,#16181a)) 78%,transparent) 0%,color-mix(in srgb,var(--igs-bar-plate,var(--igs-empty-bg,#16181a)) 95%,transparent) 100%);-webkit-backdrop-filter:blur(18px) saturate(.92);backdrop-filter:blur(18px) saturate(.92);color:var(--igs-bar-ink,#e8e5df);font-family:inherit;text-align:center;pointer-events:auto;animation:igs-ws-in .42s ease-out both;transition:background .35s ease;}
+.igs-waitstage{position:relative;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;overflow:hidden;width:100%;height:100%;background:radial-gradient(ellipse at center,color-mix(in srgb,var(--igs-bar-plate,var(--igs-empty-bg,#16181a)) 88%,transparent) 0%,color-mix(in srgb,var(--igs-bar-plate,var(--igs-empty-bg,#16181a)) 97%,transparent) 100%);-webkit-backdrop-filter:none;backdrop-filter:none;color:var(--igs-bar-ink,#e8e5df);font-family:inherit;text-align:center;pointer-events:auto;animation:igs-ws-in .42s ease-out both;transition:background .35s ease;}
 #igs-overlay .igs-waitstage{position:absolute;inset:0;z-index:6;border-radius:0;}
 .igs-waitstage.igs-embedded-loading{min-height:220px;border-radius:6px;}
 .igs-waitstage.igs-ws-closing{animation:igs-ws-out .32s ease-in both;pointer-events:none;}
-.igs-waitstage.is-exit{background:radial-gradient(ellipse at center,color-mix(in srgb,var(--igs-bar-plate,var(--igs-empty-bg,#16181a)) 68%,transparent) 0%,color-mix(in srgb,var(--igs-bar-plate,var(--igs-empty-bg,#16181a)) 90%,transparent) 100%);-webkit-backdrop-filter:blur(22px) saturate(1);backdrop-filter:blur(22px) saturate(1);}
+.igs-waitstage.is-exit{background:radial-gradient(ellipse at center,color-mix(in srgb,var(--igs-bar-plate,var(--igs-empty-bg,#16181a)) 82%,transparent) 0%,color-mix(in srgb,var(--igs-bar-plate,var(--igs-empty-bg,#16181a)) 95%,transparent) 100%);-webkit-backdrop-filter:none;backdrop-filter:none;}
 .igs-waitstage.is-error .igs-ws-dots{display:none;}
 .igs-waitstage.is-error{justify-content:flex-start;overflow:auto;}
 .igs-waitstage.is-error .igs-ws-body{flex-shrink:0;margin:auto 0;}

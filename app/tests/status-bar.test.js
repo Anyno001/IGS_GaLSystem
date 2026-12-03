@@ -1,0 +1,176 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { JSDOM } from 'jsdom';
+import { after } from 'node:test';
+import { STATUS_BAR_FIND, STATUS_BAR_REPLACE, syncStatusBarRegex } from '../src/visual/status-bar/tag-regex.js';
+import { popupToastLines, attachPopupToasts } from '../src/core/popup-toasts.js';
+
+const MATCH = '{{match}}';
+
+function applyRegex(text) {
+    const m = STATUS_BAR_FIND.match(/^\/(.*)\/([a-z]*)$/s);
+    return text.replace(new RegExp(m[1], m[2]), (whole) => STATUS_BAR_REPLACE.split(MATCH).join(whole));
+}
+
+test('显示正则把连续的半角全角标签整段换成一个状态栏，含引号的标签不动', () => {
+    const out = applyRegex('正文\n[igs-stat:favor|沈清辞|开心|中]\n［igs-stat：trust｜林晚｜上升］\n');
+    assert.equal(out.match(/id="igs-sb-root"/g).length, 1);
+    assert.match(out, /data-p="\[igs-stat:favor\|沈清辞\|开心\|中\]\n/);
+    assert.ok(out.startsWith('正文\n\n```html'));
+    assert.equal(applyRegex('[igs-stat:gift|甲|"x"]'), '[igs-stat:gift|甲|"x"]');
+});
+
+test('替换式自带样式与脚本，并避开酒馆替换里有特殊含义的写法', () => {
+    assert.ok(STATUS_BAR_REPLACE.includes('<style>') && STATUS_BAR_REPLACE.includes('<script>'));
+    assert.ok(STATUS_BAR_REPLACE.includes('--SmartThemeBotMesBlurTintColor'));
+    assert.equal(STATUS_BAR_REPLACE.split(MATCH).length, 2);
+    assert.ok(!STATUS_BAR_REPLACE.split(MATCH).join('').includes('{{'));
+    assert.ok(!/\$[0-9<]/.test(STATUS_BAR_REPLACE));
+    assert.equal(STATUS_BAR_REPLACE.split('</script>').length, 2);
+});
+
+const opened = [];
+after(() => opened.forEach((w) => w.close()));
+
+function mount(favor, hero, tags) {
+    const html = applyRegex(tags).replace(/^[\s\S]*?```html\n/, '').replace(/\n```\n$/, '');
+    const dom = new JSDOM(html, { runScripts: 'outside-only', url: 'http://localhost/' });
+    const { window } = dom;
+    window.IGS = { stats: { favor: () => favor, hero: () => hero } };
+    const scripts = [...window.document.querySelectorAll('script')].map((s) => s.textContent);
+    scripts.forEach((code) => window.eval(code));
+    opened.push(window);
+    return window;
+}
+
+const rows = [
+    { name: '沈清辞', aliases: [], avatar: '', stage: '明确喜欢', dims: { 好感: 62, 信任: 54, 了解: 41, 芥蒂: 8 } },
+    { name: '顾长风', aliases: [], avatar: '', stage: '厌烦排斥', dims: { 好感: -38, 信任: 9, 了解: 47, 芥蒂: 66 } },
+];
+const hero = [{ label: '体力', percent: 72, display: '72' }, { label: '压力', percent: 81, display: '81' }, { label: '金钱', percent: 0, display: '1,280' }];
+
+test('状态栏脚本读 IGS.stats：只画标签点到的角色，点开关后展开并显示主角区', () => {
+    const win = mount(rows, hero, '[igs-stat:favor|顾长风|反感|中]\n');
+    const root = win.document.getElementById('igs-sb-root');
+    assert.ok(root.textContent.length > 0 || root.querySelector('.d-chip'));
+    assert.equal(root.querySelectorAll('.d-chip').length, 1);
+    assert.ok(root.innerHTML.includes('顾长风') && !root.innerHTML.includes('沈清辞'));
+    root.querySelector('[data-sb-toggle]').click();
+    assert.ok(root.querySelector('.d-char'));
+    assert.ok(root.textContent.includes('−38') && root.textContent.includes('1,280'));
+});
+
+test('没有点名角色时退回前几位，数值系统没有数据时整块隐藏', () => {
+    const all = mount(rows, hero, '[igs-stat:stamina|疲惫]\n');
+    assert.equal(all.document.getElementById('igs-sb-root').querySelectorAll('.d-chip').length, 2);
+    const none = mount([], [], '[igs-stat:favor|某人|开心]\n');
+    assert.equal(none.document.body.style.display, 'none');
+});
+
+test('正则同步：写入、幂等、关闭时移除，其它正则保留', async () => {
+    let list = [{ id: 'other' }];
+    const host = { TavernHelper: { getTavernRegexes: () => list, replaceTavernRegexes: async (next) => { list = next; } } };
+    assert.equal((await syncStatusBarRegex(true, host)).changed, true);
+    assert.equal((await syncStatusBarRegex(true, host)).changed, false);
+    assert.equal(list.length, 2);
+    assert.equal((await syncStatusBarRegex(false, host)).changed, true);
+    assert.deepEqual(list, [{ id: 'other' }]);
+});
+
+test('弹窗外放事件换成普通提示：好感、检定、生图失败各一条，成功的生图不弹', () => {
+    const fx = { toasts: [{ target: '沈清辞', delta: 4 }, { target: '顾长风', delta: -9 }], growth: [], stages: [], keys: [] };
+    assert.deepEqual(popupToastLines({ kind: 'stats-fx', fx }).map((l) => l.text), ['沈清辞 好感 +4', '顾长风 好感 −9']);
+    assert.equal(popupToastLines({ kind: 'check', detail: { kind: 'check', actor: '我', attribute: '潜行', tier: '成功', roll: 12, target: 40, success: true } })[0].type, 'success');
+    assert.equal(popupToastLines({ kind: 'image', ok: false, error: '超时' })[0].type, 'error');
+    assert.deepEqual(popupToastLines({ kind: 'image', ok: true }), []);
+});
+
+test('弹窗外放订阅后按类型调用 toastr，取消订阅后不再弹', () => {
+    const calls = [];
+    let handler;
+    const off = attachPopupToasts({ subscribe: (h) => { handler = h; return () => { handler = null; }; }, global: { toastr: { info: (t) => calls.push(t) } } });
+    handler({ kind: 'notice', text: '一行提示' });
+    assert.deepEqual(calls, ['一行提示']);
+    off();
+    assert.equal(handler, null);
+});
+
+import { buildStatsPrompt, DEFAULT_STAT_PROMPTS } from '../src/scene/stats/stat-prompt.js';
+import { createStatsState } from '../src/scene/stats/stat-state.js';
+
+test('战斗扩展没开时默认标签段不带 rel、stat、heal，开了才带；用户改写过标签段则照原文', () => {
+    const off = buildStatsPrompt(createStatsState(), { combatOn: false }).content;
+    assert.ok(off.includes('igs-stat:favor'));
+    assert.ok(!off.includes('igs-combat:rel') && !off.includes('igs-combat:heal') && !off.includes('igs-combat:stat'));
+    assert.ok(!off.includes('成长与生命'));
+    const on = buildStatsPrompt(createStatsState(), { combatOn: true }).content;
+    assert.ok(on.includes('igs-combat:rel') && on.includes('igs-combat:heal'));
+    const custom = buildStatsPrompt(createStatsState(), { combatOn: false, prompts: { tags: `${DEFAULT_STAT_PROMPTS.tags}\n自定义` } }).content;
+    assert.ok(custom.includes('igs-combat:rel') && custom.includes('自定义'));
+});
+
+test('头像是立绘时按脸部放大取景，自定义头像仍铺满', () => {
+    const sprite = mount([{ ...rows[0], avatar: 'http://x/sprite.png', avatarKind: 'sprite' }], [], '[igs-stat:favor|沈清辞|开心]\n');
+    assert.match(sprite.document.getElementById('igs-sb-root').innerHTML, /background-size:260% auto/);
+    const plain = mount([{ ...rows[0], avatar: 'http://x/a.png', avatarKind: 'avatar' }], [], '[igs-stat:favor|沈清辞|开心]\n');
+    assert.match(plain.document.getElementById('igs-sb-root').innerHTML, /background-size:cover/);
+});
+
+test('隐藏模式下数值提示词只留好感度相关与体力压力金钱，其余标签和段落去掉', () => {
+    const on = buildStatsPrompt(createStatsState(), { favorOnly: true, combatOn: false }).content;
+    for (const kind of ['favor', 'trust', 'grudge', 'know', 'event', 'stamina', 'money', 'stress']) assert.ok(on.includes(`igs-stat:${kind}`), kind);
+    for (const kind of ['hurt', 'grow', 'insight', 'sleep', 'skip', 'hero']) assert.ok(!on.includes(`igs-stat:${kind}`), kind);
+    assert.ok(!on.includes('成长：'));
+    const off = buildStatsPrompt(createStatsState(), { favorOnly: false, combatOn: false }).content;
+    assert.ok(off.includes('igs-stat:hurt') && off.includes('igs-stat:grow'));
+});
+
+test('主角区只画实际启用的项，不给未启用项补 0', () => {
+    const win = mount(rows, [{ label: '金钱', percent: 0, display: '880 两' }], '[igs-stat:favor|沈清辞|开心]\n');
+    const root = win.document.getElementById('igs-sb-root');
+    root.querySelector('[data-sb-toggle]').click();
+    const heroBox = root.querySelector('.d-hero');
+    assert.ok(heroBox);
+    assert.equal(heroBox.getAttribute('data-cols'), '1');
+    assert.equal(heroBox.querySelectorAll('.d-cell').length, 1);
+    assert.ok(heroBox.textContent.includes('880 两'));
+    assert.ok(!heroBox.textContent.includes('体力') && !heroBox.textContent.includes('压力'));
+});
+
+test('旧楼不吞最新楼变化量，且无变化的新楼不再残留上一楼的差值', () => {
+    const hostDom = new JSDOM('<div id="chat"><div class="mes" mesid="1"></div><div class="mes" mesid="2"></div></div>', { url: 'http://localhost/' });
+    const hostWin = hostDom.window;
+    let current = [{ ...rows[0], dims: { 好感: 58, 信任: 54, 了解: 41, 芥蒂: 8 } }];
+    hostWin.IGS = { stats: { favor: () => current, hero: () => [] } };
+    const mountInMes = (mesEl) => {
+        const html = applyRegex('[igs-stat:favor|沈清辞|开心]\n').replace(/^[\s\S]*?```html\n/, '').replace(/\n```\n$/, '');
+        const dom = new JSDOM(html, { runScripts: 'outside-only', url: 'http://localhost/' });
+        const win = dom.window;
+        Object.defineProperty(win, 'parent', { value: hostWin });
+        Object.defineProperty(win, 'frameElement', { value: { isConnected: true, style: {}, closest: () => mesEl } });
+        [...win.document.querySelectorAll('script')].forEach((s) => win.eval(s.textContent));
+        opened.push(win);
+        return win;
+    };
+    const [mes1, mes2] = hostWin.document.querySelectorAll('#chat .mes');
+    // 先把第 1 楼当作当前最新楼建立基线 58
+    mes2.remove();
+    mountInMes(mes1);
+    // 新楼第 2 楼到来，数值涨到 62；即使第 1 楼先重绘也不会吞掉 +4
+    hostWin.document.getElementById('chat').appendChild(mes2);
+    current = [{ ...rows[0], dims: { 好感: 62, 信任: 54, 了解: 41, 芥蒂: 8 } }];
+    mountInMes(mes1);
+    const w2 = mountInMes(mes2);
+    const root2 = w2.document.getElementById('igs-sb-root');
+    root2.querySelector('[data-sb-toggle]').click();
+    assert.ok(root2.textContent.includes('+4'));
+    // 第 3 楼到来但无数值变化：不再残留第 2 楼的 +4
+    const mes3 = hostWin.document.createElement('div');
+    mes3.className = 'mes';
+    mes3.setAttribute('mesid', '3');
+    hostWin.document.getElementById('chat').appendChild(mes3);
+    const w3 = mountInMes(mes3);
+    const root3 = w3.document.getElementById('igs-sb-root');
+    assert.ok(!root3.textContent.includes('+4'));
+    hostWin.close();
+});

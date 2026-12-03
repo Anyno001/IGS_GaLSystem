@@ -94,7 +94,8 @@ import { floorKeyOf } from '../../media/illustration-store.js';
 import { cgEntryFromPhoto } from '../../media/cg-library.js';
 import { normalizeMoodGroups, resolveMoodGroup } from '../../scene/mood-groups.js';
 
-import { getOriginalReaderHtml, getOriginalReaderSource, getOriginalReaderStyleText, ORIGINAL_READER_REQUIRED_SELECTORS, ORIGINAL_READER_STYLE_CONTRACT } from './original-reader-source.js';
+import { getCoreReaderStyleText, getOriginalReaderHtml, getOriginalReaderSource, ORIGINAL_READER_REQUIRED_SELECTORS, ORIGINAL_READER_STYLE_CONTRACT } from './original-reader-source.js';
+import { ensureReaderFeatureStyle, syncReaderFeatureStyles } from './reader-lazy-styles.js';
 import { SETTINGS_CATEGORIES, categoryOfPage, currentSettingsPage, openSettingsPage } from './settings-pages.js';
 import { normalizeSettingsTheme } from './settings-theme.js';
 import { DEFAULT_IMAGE_API, DIALOG_FONT_OPTIONS, DEFAULT_PINNED_TOOLBAR_BUTTONS, DEFAULT_SCENE_PROMPT_RULE, normalizeScenePromptRule, PROMPT_RULE_OUTFIT_HINT, scenePromptRuleOutfitHint, READER_SETTINGS_SCHEMA_VERSION, SETTINGS_PANEL_REQUIRED_SELECTORS, SETTINGS_PANEL_TAB_CONTRACT, TOOLBAR_ACTIONS, VN_THEME_PRESETS } from './reader-host-constants.js';
@@ -180,6 +181,9 @@ import { createForumRegistry } from './forum-reader-registry.js';
 import { createAnkeStore } from './forum-anke-store.js';
 import { ankeVisibleVotes, ankeVoteOf } from './forum-anke-play.js';
 import { normalizeForumReaderSettings } from './forum-reader-settings.js';
+import { commSettingsOf } from './comm-reader-settings.js';
+import { COMM_TAIL_LIMIT, commPlanOf, commSameSpeaker, commTailItems, markCommGapRows } from './comm-reader-model.js';
+import { finishCommReveal, syncCommReader } from './comm-reader-layer.js';
 import { forumBlocksImages } from '../../generated-images/image-block.js';
 import { applyForumFxBlock } from './forum-fx-block.js';
 import { normalizeMangaFxSettings, pickMangaSymbol } from './fx-settings.js';
@@ -197,6 +201,37 @@ const logWait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // 盖住舞台的面板（地图、资料、战斗、卡组构筑）同一时刻只开一个。
 const anyPanelOpen = (dom) => Boolean(dom && (dom.mapController?.isOpen() || dom.recordController?.isOpen()
     || dom.combatController?.isOpen() || dom.combatDeckController?.isOpen() || dom.originPageController?.isOpen() || dom.heroManualModal?.isOpen()));
+
+const systemRoleKeyCache = new WeakMap();
+const live2dBindingsKeyCache = new WeakMap();
+
+function systemRolePrepareKey(systemRole) {
+    if (!systemRole || typeof systemRole !== 'object') return '';
+    let key = systemRoleKeyCache.get(systemRole);
+    if (key === undefined) {
+        key = JSON.stringify(systemRole);
+        systemRoleKeyCache.set(systemRole, key);
+    }
+    return key;
+}
+
+function live2dBindingsPrepareKey(bindings) {
+    if (!bindings || typeof bindings !== 'object') return '';
+    let key = live2dBindingsKeyCache.get(bindings);
+    if (key === undefined) {
+        key = Object.keys(bindings).join('\0');
+        live2dBindingsKeyCache.set(bindings, key);
+    }
+    return key;
+}
+
+function clonePageFx(fx) {
+    if (!fx || typeof fx !== 'object') return {};
+    return {
+        ...fx,
+        items: Array.isArray(fx.items) ? fx.items.map((item) => (item && typeof item === 'object' ? { ...item } : item)) : fx.items,
+    };
+}
 
 // 翻页时设置没变就复用上次整理好的阅读器设置：每次整份深拷贝再跑几十项整理，是翻页最大的一块 JS 开销。
 // 存储配置是共享只读的，改设置会换新引用，按引用判断即可。返回浅拷贝：调用方只改顶层字段，下层对象只读。
@@ -365,7 +400,11 @@ export function createIgsReaderHost(options = {}) {
             if (result && result.openPanel === 'build') {
                 const current = state.activeReader;
                 const overlay = current?.dom?.overlay;
-                if (overlay && current.dom.combatDeckController && combatBattleOn(current.snapshot?.readerSettings?.combatExpansion) && !anyPanelOpen(current.dom)) current.dom.combatDeckController.open(overlay, { build: result.name });
+                if (overlay && current.dom.combatDeckController && combatBattleOn(current.snapshot?.readerSettings?.combatExpansion) && !anyPanelOpen(current.dom)) {
+                    ensureReaderFeatureStyle(overlay.ownerDocument, 'panels');
+                    ensureReaderFeatureStyle(overlay.ownerDocument, 'combat-deck');
+                    current.dom.combatDeckController.open(overlay, { build: result.name });
+                }
             }
         },
     });
@@ -432,7 +471,7 @@ export function createIgsReaderHost(options = {}) {
         },
         async paint({ characters, outfits, nude, description, nsfw, caption, aspect } = {}) {
             const service = options.illustrations;
-            if (!service || typeof service.paintStandaloneCg !== 'function') return { ok: false, error: '生图服务没有接入' };
+            if (!service || typeof service.paintStandaloneCg !== 'function') return { ok: false, error: '尚未启用生图服务' };
             const result = await service.paintStandaloneCg({ characters, outfits, nude, description, nsfw, aspect });
             if (!result || !result.ok) return { ok: false, error: (result && result.error) || 'CG 生成失败' };
             const album = options.cgGallery;
@@ -2102,7 +2141,7 @@ export function createIgsReaderHost(options = {}) {
                 signal: readerRecoveryController.signal, global: options.global || globalThis,
                 isActive: () => Boolean(state.activeReader),
                 retryUnchanged: false,
-                waitFor: { message: '正在等待本次回复生成完成，随后自动发送已输入的内容。' },
+                waitFor: { message: '当前回复还没写完，完成后会自动发出你的消息' },
                 canResume: () => state.activeReader?.streamPhase !== 'streaming',
             });
             if (!state.activeReader) return { ok: true, cancelled: true };
@@ -2110,7 +2149,7 @@ export function createIgsReaderHost(options = {}) {
         // 停在旧楼时发送：剧情会接在最新楼后面，先确认，免得以为是在旧楼的语境里接着写。
         if (Number(state.activeReader.turnOffset) > 0) {
             const floorId = currentTurnMessageId(state.activeReader);
-            const confirmed = await pageModal.confirm(`现在停在旧楼（第 ${floorId} 楼）。发送后剧情接在最新楼后面，回复到了会切过去。继续发送？`);
+            const confirmed = await pageModal.confirm(`当前正在浏览旧楼（第 ${floorId} 楼），发送后会在最新楼继续剧情并自动跳转，确认发送？`);
             if (!confirmed) return { ok: false, sent: false, reason: 'old-floor-cancelled' };
             if (!state.activeReader) return { ok: false, reason: 'reader-not-open' };
         }
@@ -2378,7 +2417,7 @@ export function createIgsReaderHost(options = {}) {
         // 悬浮输入框没有选项时也只给一条「采取其他行动」，点了才出框。
         if (!items.length && !quick.length && !itemCatalog.length && !floatInput) {
             hideOptionBubbles(container);
-            if (!optionsForShow.silent) writeToastSafe('未找到选项表（选项 / 选项表 / 行动选项 / 检定建议表）或表为空');
+            if (!optionsForShow.silent) writeToastSafe('当前没有可用选项（选项表为空）');
             return;
         }
         container.setAttribute('data-igs-pos', cfg.position);
@@ -2500,7 +2539,7 @@ export function createIgsReaderHost(options = {}) {
         try { result = typeof options.statsDice === 'function' ? options.statsDice(check.dice, { userName }) : null; } catch (error) { result = null; }
         if (!result) result = await resolveDiceCommand(check.dice, findAcuDice(global), { random: options.random, userName, readAbilities: combatAbilityReader(userName), readSkillTable: skillTableReader(global, userName) });
         if (!result || !result.ok) {
-            writeToastSafe(`检定未执行：${result && result.reason || '未知原因'}，已按原命令发送`);
+            writeToastSafe(`未能完成检定：${result && result.reason || '未知原因'}，已直接发送原选项`);
             return fallback;
         }
         await playOptionResultFx(result, { force: Boolean(result.statsFx) });
@@ -2654,13 +2693,17 @@ export function createIgsReaderHost(options = {}) {
                 arrow?.setAttribute('aria-expanded', 'false');
                 arrow?.focus?.();
             }
+            if (normalizedAction === 'combat') {
+                ensureReaderFeatureStyle(overlay.ownerDocument, 'panels');
+                ensureReaderFeatureStyle(overlay.ownerDocument, 'combat-deck');
+                return current.dom.combatDeckController.open(overlay);
+            }
+            ensureReaderFeatureStyle(overlay.ownerDocument, 'panels');
             return normalizedAction === 'map'
                 ? current.dom.mapController.open(overlay, settings, current.snapshot?.content?.sceneLocation, current.snapshot?.content?.sceneTime, current.snapshot?.content?.sceneWeather)
-                : normalizedAction === 'combat'
-                    ? current.dom.combatDeckController.open(overlay)
-                    : normalizedAction === 'origin'
-                        ? current.dom.originPageController.open(overlay)
-                        : current.dom.recordController.open(overlay, settings, normalizedAction);
+                : normalizedAction === 'origin'
+                    ? current.dom.originPageController.open(overlay)
+                    : current.dom.recordController.open(overlay, settings, normalizedAction);
         }
         if (normalizedAction === 'toggle-status-hud') {
             return state.activeReader.controller.toggleStatusHud();
@@ -2674,7 +2717,7 @@ export function createIgsReaderHost(options = {}) {
             if (optionBox && !optionBox.hasAttribute('hidden')) {
                 hideOptionBubbles(optionBox);
                 // 论坛体：收起选项就停在帖子底部，不再往回退一批。
-                if (state.activeReader.forumBase || state.activeReader.dom.overlay.getAttribute('data-igs-log-reader') !== 'on') {
+                if (state.activeReader.forumBase || state.activeReader.commBase || state.activeReader.dom.overlay.getAttribute('data-igs-log-reader') !== 'on') {
                     return { ok: true, moved: false, reason: 'option-bubbles-hidden', index: state.activeReader.index };
                 }
             }
@@ -2739,6 +2782,8 @@ export function createIgsReaderHost(options = {}) {
             if (anyPanelOpen(current.dom)) return { ok: false, reason: 'panel-open' };
             const overlay = current.dom?.overlay;
             if (!overlay || !current.dom?.combatDeckController) return { ok: false, reason: 'combat-entry-missing' };
+            ensureReaderFeatureStyle(overlay.ownerDocument, 'panels');
+            ensureReaderFeatureStyle(overlay.ownerDocument, 'combat-deck');
             return current.dom.combatDeckController.open(overlay);
         }
         if (normalizedAction === 'combat-resume') return resumeCombatFromReader();
@@ -2757,6 +2802,7 @@ export function createIgsReaderHost(options = {}) {
         if (normalizedAction === 'log-chain') {
             const rs = state.activeReader.snapshot.readerSettings || {};
             const kind = readerKindOf(state.activeReader);
+            if (kind === 'comm') return saveReaderSettingsPatch({ commReader: { ...(rs.commReader || {}), chain: !commSettingsOf(rs).chain } });
             if (kind === 'forum') return saveReaderSettingsPatch({ forumReader: { ...(rs.forumReader || {}), chain: !forumSettingsOf(rs).chain } });
             return kind === 'chat'
                 ? saveReaderSettingsPatch({ chatReader: { ...(rs.chatReader || {}), chain: !chatSettingsOf(rs).chain } })
@@ -2766,22 +2812,29 @@ export function createIgsReaderHost(options = {}) {
             const rs = state.activeReader.snapshot.readerSettings || {};
             const turnOn = !normalizeLogReaderSettings(rs.logReader).on;
             return saveReaderSettingsPatch(turnOn
-                ? { logReader: { ...(rs.logReader || {}), on: true }, chatReader: { ...(rs.chatReader || {}), on: false }, forumReader: { ...(rs.forumReader || {}), on: false } }
+                ? { logReader: { ...(rs.logReader || {}), on: true }, chatReader: { ...(rs.chatReader || {}), on: false }, forumReader: { ...(rs.forumReader || {}), on: false }, commReader: { ...(rs.commReader || {}), on: false } }
                 : { logReader: { ...(rs.logReader || {}), on: false } });
         }
         if (normalizedAction === 'chat-mode') {
             const rs = state.activeReader.snapshot.readerSettings || {};
             const turnOn = !normalizeChatReaderSettings(rs.chatReader).on;
             return saveReaderSettingsPatch(turnOn
-                ? { chatReader: { ...(rs.chatReader || {}), on: true }, logReader: { ...(rs.logReader || {}), on: false }, forumReader: { ...(rs.forumReader || {}), on: false } }
+                ? { chatReader: { ...(rs.chatReader || {}), on: true }, logReader: { ...(rs.logReader || {}), on: false }, forumReader: { ...(rs.forumReader || {}), on: false }, commReader: { ...(rs.commReader || {}), on: false } }
                 : { chatReader: { ...(rs.chatReader || {}), on: false } });
         }
         if (normalizedAction === 'forum-mode') {
             const rs = state.activeReader.snapshot.readerSettings || {};
             const turnOn = !normalizeForumReaderSettings(rs.forumReader).on;
             return saveReaderSettingsPatch(turnOn
-                ? { forumReader: { ...(rs.forumReader || {}), on: true }, logReader: { ...(rs.logReader || {}), on: false }, chatReader: { ...(rs.chatReader || {}), on: false } }
+                ? { forumReader: { ...(rs.forumReader || {}), on: true }, logReader: { ...(rs.logReader || {}), on: false }, chatReader: { ...(rs.chatReader || {}), on: false }, commReader: { ...(rs.commReader || {}), on: false } }
                 : { forumReader: { ...(rs.forumReader || {}), on: false } });
+        }
+        if (normalizedAction === 'comm-mode') {
+            const rs = state.activeReader.snapshot.readerSettings || {};
+            const turnOn = !commSettingsOf(rs).on;
+            return saveReaderSettingsPatch(turnOn
+                ? { commReader: { ...(rs.commReader || {}), on: true }, logReader: { ...(rs.logReader || {}), on: false }, chatReader: { ...(rs.chatReader || {}), on: false }, forumReader: { ...(rs.forumReader || {}), on: false } }
+                : { commReader: { ...(rs.commReader || {}), on: false } });
         }
         if (normalizedAction === 'tts-reroll') {
             return rerollTts();
@@ -2947,16 +3000,16 @@ export function createIgsReaderHost(options = {}) {
             : null;
         const currentMessageId = currentTurnMessageId(current);
         if (currentMessageId == null || !getAdjacentMessage) {
-            writeToast('楼层切换需要宿主消息列表。');
+            writeToast('暂时无法读取聊天记录，无法切换楼层');
             return { ok: true, moved: false, reason: 'turn-switch-host-required' };
         }
         const target = await getAdjacentMessage(currentMessageId, delta);
         if (!target) {
-            if (!quiet) writeToast(delta > 0 ? '没有下一轮' : '没有上一轮');
+            if (!quiet) writeToast(delta > 0 ? '没有下一楼' : '没有上一楼');
             return { ok: true, moved: false, reason: 'turn-not-found', messageId: currentMessageId };
         }
         const nextOffset = Math.max(0, (Number(current.turnOffset) || 0) - Number(delta));
-        return openReaderTurn(current, target, nextOffset, delta > 0 ? '已切到下一轮' : '已切到上一轮');
+        return openReaderTurn(current, target, nextOffset, delta > 0 ? '已切到下一楼' : '已切到上一楼');
     }
 
     function currentTurnMessageId(current) {
@@ -3041,7 +3094,7 @@ export function createIgsReaderHost(options = {}) {
         if (!current) return { ok: false, reason: 'reader-not-open' };
         const turns = await listTurnsSafe();
         if (!turns.length) {
-            writeToast('楼层切换需要宿主消息列表。');
+            writeToast('暂时无法读取聊天记录，无法切换楼层');
             return { ok: true, moved: false, reason: 'turn-switch-host-required' };
         }
         const ids = turns.map((turn) => Number(turn && turn.id));
@@ -3137,6 +3190,7 @@ export function createIgsReaderHost(options = {}) {
         const overlay = current && current.dom && current.dom.overlay;
         if (!overlay || !overlay.ownerDocument) return { ok: false, reason: 'reader-not-open' };
         if (turnIndexPanel && turnIndexPanel.isOpen()) return turnIndexPanel.close();
+        ensureReaderFeatureStyle(overlay.ownerDocument, 'panels');
         // 等待期间打开、点击时宿主仍在生成才按历史阅读处理；回复写完后目录还开着时，点「最新」照常读最新楼。
         const waitingNow = () => fromWait && !streamObserver.hasGenerationSettled();
         turnIndexPanel = createTurnIndexPanel(overlay.ownerDocument, {
@@ -3274,6 +3328,7 @@ export function createIgsReaderHost(options = {}) {
     function logReaderBase(current, snapshot) {
         current.chatBase = false;
         current.forumBase = false;
+        current.commBase = false;
         const overlay = current.dom && current.dom.overlay;
         if (!overlay || !snapshot || !snapshot.readerSettings) return false;
         if (current.logLiveOpen) {
@@ -3286,9 +3341,11 @@ export function createIgsReaderHost(options = {}) {
         const probe = { mode: snapshot.mode, embedded: isEmbeddedReaderMode(snapshot.mode), width: rect.width, height: rect.height, phone, comic: isComicModeActive(snapshot.readerSettings) };
         // 线上聊天模式与纵向互斥；都开着（旧存档）时聊天优先。chatBase 只标明是哪一种，logBase 表示任一种阅读模式生效。
         // 论坛体是第三种，同样互斥；旧存档多开时论坛 > 聊天 > 纵向。
-        current.forumBase = isLogReaderActive({ settings: snapshot.readerSettings.forumReader, ...probe });
-        current.chatBase = !current.forumBase && isLogReaderActive({ settings: snapshot.readerSettings.chatReader, ...probe });
-        return current.forumBase || current.chatBase || isLogReaderActive({ settings: snapshot.readerSettings.logReader, ...probe });
+        // 通讯模式是第四种，同样互斥；旧存档多开时通讯 > 论坛 > 聊天 > 纵向。
+        current.commBase = isLogReaderActive({ settings: snapshot.readerSettings.commReader, ...probe });
+        current.forumBase = !current.commBase && isLogReaderActive({ settings: snapshot.readerSettings.forumReader, ...probe });
+        current.chatBase = !current.commBase && !current.forumBase && isLogReaderActive({ settings: snapshot.readerSettings.chatReader, ...probe });
+        return current.commBase || current.forumBase || current.chatBase || isLogReaderActive({ settings: snapshot.readerSettings.logReader, ...probe });
     }
 
     // 本楼的 log 行：按分页计划算一次，楼层原文变了（流式、重新生成）才重算。
@@ -3303,6 +3360,7 @@ export function createIgsReaderHost(options = {}) {
             log.rev += 1;
             log.key = `${snapshot.messageId}:${log.rev}`;
             log.avatars = new Map();
+            log.commPrev = null;
             log.rows = logRowsOf(floor.pages, {
                 keyOf: floor.keyOf, userKey: floor.userKey, inherited: floor.inheritedSceneState,
                 groupOf: (mood) => resolveMoodGroup(mood, rs._sceneAssets && rs._sceneAssets.moodGroups) || mood,
@@ -3316,6 +3374,7 @@ export function createIgsReaderHost(options = {}) {
                     return chatOn ? '' : formatChatBlockAsText(chat);
                 },
             });
+            if (current.commBase) markCommGapRows(log.rows, floor.source);
         }
         return log;
     }
@@ -3478,7 +3537,7 @@ ${row.key}`;
         if (!log || log.running) return;
         const per = logBatchSize(current);
         const unit = logUnitOf(current);
-        const end = nextBatchEnd(log.rows, from, per, unit);
+        const end = nextBatchEnd(log.rows, from, per, logContOf(current));
         const key = log.key;
         log.running = true;
         log.skip = false;
@@ -3487,7 +3546,7 @@ ${row.key}`;
         log.batchStartFor = key;
         current.autoPlayer?.refresh();
         try {
-            if (per >= 1e6 && readerKindOf(current) === 'forum' && end - 1 > from) {
+            if (per >= 1e6 && ['forum', 'comm'].includes(readerKindOf(current)) && end - 1 > from) {
                 log.live = -1;
                 current.index = end - 1;
                 current.pageRenderAt = Date.now();
@@ -3541,7 +3600,7 @@ ${row.key}`;
     }
 
     function readerKindOf(current) {
-        return current.forumBase ? 'forum' : current.chatBase ? 'chat' : 'log';
+        return current.commBase ? 'comm' : current.forumBase ? 'forum' : current.chatBase ? 'chat' : 'log';
     }
     // 停在这一行时交回原渲染（播聊天演出 / 开卡片）。论坛体的聊天页画成帖内截图，留在列表里不交回。
     function logHandoff(current, snapshot, row) {
@@ -3553,9 +3612,18 @@ ${row.key}`;
     function logUnitOf(current) {
         return readerKindOf(current) === 'chat' ? isChatCont : null;
     }
+    // 通讯模式不连续播放时，一次点击把同一个人连着说的几行逐行放完，遇到时间跨度或换人才停。
+    function logContOf(current) {
+        const kind = readerKindOf(current);
+        if (kind === 'comm') {
+            const s = commSettingsOf(current.snapshot.readerSettings);
+            return !s.chain && s.perTap < 1e6 ? commSameSpeaker : null;
+        }
+        return kind === 'chat' ? isChatCont : null;
+    }
     function logBatchSize(current) {
         const rs = current.snapshot.readerSettings;
-        const settingsOf = { forum: forumSettingsOf, chat: chatSettingsOf, log: logSettingsOf }[readerKindOf(current)];
+        const settingsOf = { comm: commSettingsOf, forum: forumSettingsOf, chat: chatSettingsOf, log: logSettingsOf }[readerKindOf(current)];
         return settingsOf(rs).perTap;
     }
 
@@ -3565,7 +3633,7 @@ ${row.key}`;
         if (!log || !log.rows) return null;
         if (log.running) {
             log.skip = true;
-            ({ forum: finishForumReveal, chat: finishChatReveal, log: finishLogReveal })[readerKindOf(current)](current.dom && current.dom.overlay);
+            ({ comm: finishCommReveal, forum: finishForumReveal, chat: finishChatReveal, log: finishLogReveal })[readerKindOf(current)](current.dom && current.dom.overlay);
             return { ok: true, moved: false, reason: 'log-batch-skipped', index: current.index };
         }
         const from = Number(current.index) + 1;
@@ -3581,7 +3649,7 @@ ${row.key}`;
         if (!log || !log.rows) return null;
         if (log.running) return logNext(current);
         const per = logBatchSize(current);
-        const starts = batchStartsUpTo(log.rows, Number(current.index) || 0, per, logUnitOf(current));
+        const starts = batchStartsUpTo(log.rows, Number(current.index) || 0, per, logContOf(current));
         if (starts.length < 2) return null;
         const target = starts[starts.length - 1] - 1;
         log.batchStart = starts[starts.length - 2];
@@ -3596,7 +3664,7 @@ ${row.key}`;
     // 页码进度条：窄屏阅读模式或漫画演出模式下、各自开关开着时显示；拖到哪页就跳到哪页。
     function syncScrubber(current, snapshot) {
         const rs = snapshot.readerSettings || {};
-        const on = current.logBase ? rs[{ forum: 'forumReader', chat: 'chatReader', log: 'logReader' }[readerKindOf(current)]]?.scrubber === true : isComicModeActive(rs) && rs.comicMode?.scrubber === true;
+        const on = current.logBase ? rs[{ comm: 'commReader', forum: 'forumReader', chat: 'chatReader', log: 'logReader' }[readerKindOf(current)]]?.scrubber === true : isComicModeActive(rs) && rs.comicMode?.scrubber === true;
         const total = (snapshot.content && snapshot.content.segments || []).length;
         syncPageScrubber(current.dom.overlay, on && !current.hidden ? {
             index: current.index, total,
@@ -3611,27 +3679,32 @@ ${row.key}`;
         const kind = readerKindOf(current);
         const chat = kind === 'chat';
         // 先收起没启用的那两种（收起会摘掉共用的开关属性），再同步启用的。
+        if (kind !== 'comm') syncCommReader(overlay, null);
         if (kind !== 'forum') syncForumReader(overlay, null);
         if (kind !== 'chat') syncChatReader(overlay, null);
         if (kind !== 'log') syncLogReader(overlay, null);
-        const sync = { forum: syncForumReader, chat: syncChatReader, log: syncLogReader }[kind];
+        const sync = { comm: syncCommReader, forum: syncForumReader, chat: syncChatReader, log: syncLogReader }[kind];
         if (!overlay || !log || !log.rows || !current.logBase) { sync(overlay, null); return; }
         const index = Math.max(0, Math.min(log.rows.length - 1, Number(current.index) || 0));
         if (logHandoff(current, snapshot, log.rows[index])) { sync(overlay, null); return; }
         const rs = snapshot.readerSettings || {};
         // personaOf：说话人 → 表情包性格标签，来自数值系统的特质（没启用时为空，挑图退回种子哈希）。
         const stickers = { ...normalizeStickerSettings(rs.stickers), personaOf: (name) => { try { return personaOfTraits(typeof options.traitNamesOf === 'function' ? options.traitNamesOf(name) : null); } catch (error) { return []; } } };
-        const settings = kind === 'forum' ? { ...forumSettingsOf(rs), stickers } : chat ? { ...chatSettingsOf(rs), adjust: normalizeLogReaderSettings(rs.logReader).adjust, stickers } : logSettingsOf(rs);
+        const settings = kind === 'comm' ? commSettingsOf(rs) : kind === 'forum' ? { ...forumSettingsOf(rs), stickers } : chat ? { ...chatSettingsOf(rs), adjust: normalizeLogReaderSettings(rs.logReader).adjust, stickers } : logSettingsOf(rs);
         const manga = normalizeMangaFxSettings(rs.mangaFx);
         const anyManga = { ...manga, enabled: true };
         // 论坛体是纯文字帖：文字特效 {抖:…} 只留内容，不做动效。
         const html = createLogHtml(kind === 'forum' ? { ...snapshot, readerSettings: { ...rs, textFx: { ...rs.textFx, enabled: false } } } : snapshot);
         // 跳页（目录、续读、最后一页）后没有批次记录：按当前页推出所在那一批的起点。
-        const inBatch = log.batchStart <= index && index < nextBatchEnd(log.rows, log.batchStart, settings.perTap, chat ? isChatCont : null);
+        const inBatch = log.batchStart <= index && index < nextBatchEnd(log.rows, log.batchStart, settings.perTap, logContOf(current));
         if (!inBatch || log.batchStartFor !== log.key) {
-            const starts = batchStartsUpTo(log.rows, index, settings.perTap, chat ? isChatCont : null);
+            const starts = batchStartsUpTo(log.rows, index, settings.perTap, logContOf(current));
             log.batchStart = starts[starts.length - 1];
             log.batchStartFor = log.key;
+        }
+        if (kind === 'comm') {
+            log.revealing = syncCommLayer(current, snapshot, { overlay, log, index, settings }).revealing;
+            return;
         }
         if (kind === 'forum') {
             log.revealing = syncForumLayer(current, snapshot, { overlay, log, index, settings, html }).revealing;
@@ -3688,6 +3761,205 @@ ${row.key}`;
             },
         });
         log.revealing = result.revealing;
+    }
+
+    // 通讯模式：取上一 AI 楼末尾 + 紧随的用户发言（共约 3 条），用于无缝承接在新楼开头。
+    function commTailFor(current, snapshot, { log, settings, byRow, messageId }) {
+        if (!settings.chainTail || messageId <= 0) return [];
+        const ctx = getSillyTavernContext(options.global || globalThis) || {};
+        const chat = ctx.chat;
+        if (!Array.isArray(chat)) return [];
+        const userTexts = [];
+        let prevAiId = -1;
+        let prevAiMsg = null;
+        for (let i = Math.min(chat.length, messageId) - 1; i >= 0; i--) {
+            const m = chat[i];
+            if (!m || m.is_system) continue;
+            if (m.is_user) {
+                const text = String(m.mes || '').trim();
+                if (text) userTexts.unshift(text);
+                if (userTexts.length >= COMM_TAIL_LIMIT) break;
+                continue;
+            }
+            prevAiId = i;
+            prevAiMsg = m;
+            break;
+        }
+        if (prevAiId < 0 && !userTexts.length) return [];
+        let prevByRow = [];
+        let prevFloor = null;
+        if (prevAiId >= 0 && userTexts.length < COMM_TAIL_LIMIT) {
+            const rs = snapshot.readerSettings || {};
+            const prevRaw = String((prevAiMsg && prevAiMsg.mes) || '');
+            const userName = String(ctx.name1 || (log.floor && log.floor.userName) || '');
+            const prevKey = JSON.stringify([
+                prevAiId, prevRaw.length, textHash(prevRaw),
+                settings.narration, settings.thought, userName,
+                Boolean(rs._sceneAssets && rs._sceneAssets.enabled),
+            ]);
+            if (log.commPrev && log.commPrev.key === prevKey) {
+                prevByRow = log.commPrev.byRow;
+                prevFloor = log.commPrev.floor;
+            } else {
+                try {
+                    const extracted = buildIgsTextPayload(prevRaw, {
+                        sourceFilter: current.payload && current.payload.sourceFilter,
+                        virtualRegex: current.payload && current.payload.virtualRegex,
+                        sceneAssets: rs._sceneAssets,
+                        sentencePaging: rs._sentencePaging,
+                        dialogueSentencePaging: rs._dialogueSentencePaging,
+                    }) || {};
+                    const enforceExcluded = extracted.hasExcludedTextBlocks === true;
+                    const text = enforceExcluded
+                        ? extracted.formattedText
+                        : firstRenderableText(extracted.formattedText, extracted.visibleText, extracted.cleanedRaw, prevRaw);
+                    const extractedSegments = Array.isArray(extracted.textSegments) ? extracted.textSegments : [];
+                    const rawSegments = enforceExcluded
+                        ? extractedSegments
+                        : extractedSegments.some((seg) => String(seg || '').trim())
+                            ? extractedSegments
+                            : buildTextSegments(stripSceneDirectiveLines(text));
+                    const dialogueBody = (value) => {
+                        const src = String(value == null ? '' : value).trim();
+                        const matched = src.match(/^\[([^\]\n]+)\]\s*[:：]\s*([\s\S]*)$/);
+                        return matched ? matched[2].trim() : src;
+                    };
+                    const segments = rawSegments
+                        .map((seg) => stripSceneDirectivesInline(String(seg || '').replace(/[\u200B-\u200C\u2060-\u2064]/g, '')))
+                        .filter((seg) => {
+                            const visible = String(seg || '').trim();
+                            const readable = visible.replace(/\u200D/g, '');
+                            return readable.length > 0 && (!/^\[[^\]\n]+\]\s*[:：]/.test(readable)
+                                || stripWrappingQuotes(dialogueBody(readable)).length > 0);
+                        });
+                    if (segments.length) {
+                        prevFloor = prepareReaderFloor({
+                            text, segments, extracted,
+                            payload: { raw: prevRaw, messageId: prevAiId },
+                            scene: {},
+                            readerSettings: rs,
+                            userName,
+                        });
+                        const prevRows = logRowsOf(prevFloor.pages, {
+                            keyOf: prevFloor.keyOf,
+                            userKey: prevFloor.userKey,
+                            groupOf: (mood) => resolveMoodGroup(mood, rs._sceneAssets && rs._sceneAssets.moodGroups) || mood,
+                            showSystemName: normalizeSystemRoleSettings(rs.systemRole).showName,
+                            solo: (i) => (parseHtmlCardMarker(prevFloor.segments[i]) >= 0 ? '重看卡片' : ''),
+                            textOf: (i) => {
+                                const chatBlock = logChatOf(prevFloor, i);
+                                if (!chatBlock) return parseChatMarker(prevFloor.segments[i]) >= 0 ? '' : null;
+                                if (logChatSystemOnly(chatBlock, rs)) return chatBlock.messages.map((item) => item.text).filter(Boolean).join('\n');
+                                return formatChatBlockAsText(chatBlock);
+                            },
+                        });
+                        prevByRow = commPlanOf(prevRows, {
+                            source: prevFloor.source,
+                            userNames: [userName, '{{user}}'].filter(Boolean),
+                            narration: settings.narration,
+                            thought: settings.thought,
+                        });
+                    }
+                } catch (_) {
+                    prevByRow = [];
+                    prevFloor = null;
+                }
+                log.commPrev = { key: prevKey, byRow: prevByRow, floor: prevFloor };
+            }
+        }
+        const rs = snapshot.readerSettings || {};
+        const assets = rs._sceneAssets || {};
+        const prevIdentity = prevFloor && prevAiId >= 0 ? readIllustrationIdentity(prevAiId) : null;
+        const photoOf = (item) => {
+            if (!prevFloor) return '';
+            const hit = prevFloor.illustrations && prevFloor.illustrations[item.row];
+            if (hit && typeof options.getIllustrationUrl === 'function') {
+                const url = String(options.getIllustrationUrl({
+                    chatId: prevIdentity && prevIdentity.chatId,
+                    messageId: prevAiId,
+                    swipeId: prevIdentity && prevIdentity.swipeId,
+                    slot: hit.slot,
+                }) || '');
+                if (url) return url;
+            }
+            if (assets.enabled && assets.eventCgs && prevFloor.eventCgs && prevFloor.eventCgs[item.row]) {
+                return concreteReaderAssetUrl(prevFloor.eventCgs[item.row].url);
+            }
+            return '';
+        };
+        return commTailItems(prevByRow, userTexts, { limit: COMM_TAIL_LIMIT, nextByRow: byRow, photoOf });
+    }
+
+    // 通讯模式：楼层原文里的标签与 log 行整理成条目（见 comm-reader-model.js），渲染只认结果。
+    // 回复选项留痕：拿紧接着的用户楼层原文去比对；最新一楼不传，选项还能点。
+    function syncCommLayer(current, snapshot, { overlay, log, index, settings }) {
+        const rs = snapshot.readerSettings || {};
+        const floor = log.floor;
+        const messageId = Number(snapshot.messageId) || 0;
+        let next;
+        try {
+            const chat = getSillyTavernContext(options.global || globalThis)?.chat;
+            if (Array.isArray(chat) && messageId < chat.length - 1) next = chat[messageId + 1] && chat[messageId + 1].is_user ? String(chat[messageId + 1].mes || '') : '';
+        } catch (_) { next = undefined; }
+        const byRow = commPlanOf(log.rows, { source: floor.source, next, userNames: [floor.userName, '{{user}}'].filter(Boolean), narration: settings.narration, thought: settings.thought });
+        const tail = commTailFor(current, snapshot, { log, settings, byRow, messageId });
+        // 照片：读本页的 CG（生成插图 / 绑定槽位 / CG 库），图还没读回时先显示占位。
+        const photoUrls = new Map();
+        for (const items of byRow) for (const item of items) {
+            if (item.t !== 'photo') continue;
+            const pick = forumImagePick(current, floor, rs, item.row, messageId);
+            // 生成的照片优先；风景照没有生成图时用素材库里本页的背景（出图端已在有现成背景时跳过生成）。
+            photoUrls.set(item, (pick.cg && pick.cg.url) || (item.kind === '风景' && pick.scene && pick.scene.url) || '');
+        }
+        const fill = async (text) => {
+            if (state.activeReader !== current) return;
+            if (isEmbeddedReaderMode(current.mode) || isDockReaderMode(current.mode)) {
+                const put = typeof options.setInputText === 'function' ? options.setInputText : async () => ({ ok: false, reason: 'missing-input-api' });
+                const result = await put(text);
+                if (!result || result.ok === false) writeToastSafe(result && result.reason || '酒馆输入框不可用');
+                return;
+            }
+            current.inputValue = text;
+            const input = current.dom && current.dom.input;
+            if (input) { input.value = text; if (typeof input.focus === 'function') input.focus(); }
+        };
+        const page = floor.pages[index] || {};
+        const st = page.sceneStateForBg || floor.inheritedSceneState || null;
+        let sceneUrl = '';
+        if (st && st.scene && rs._sceneAssets && rs._sceneAssets.enabled && floor.assets) {
+            try { sceneUrl = concreteReaderAssetUrl(floor.assets.background(st).url); } catch (_) { sceneUrl = ''; }
+        }
+        if (!sceneUrl) sceneUrl = concreteReaderAssetUrl((snapshot.content && snapshot.content.backgroundImage) || '');
+        const sceneInfo = {
+            url: sceneUrl,
+            loc: String((st && st.scene) || '').trim(),
+            time: String((st && st.time) || '').trim(),
+        };
+        return syncCommReader(overlay, {
+            floorKey: log.key,
+            sig: JSON.stringify([
+                settings.narration, settings.thought, settings.skin, settings.chainTail,
+                next === undefined ? null : next, [...photoUrls.values()],
+                tail.map((x) => [x.t, x.text || x.cap || '', x.url || '', Boolean(x.me)]),
+            ]),
+            sceneInfo,
+            tail,
+            byRow,
+            upto: log.fresh ? -1 : index,
+            live: log.live == null ? -1 : log.live,
+            settings,
+            hidden: Boolean(current.hidden),
+            photoOf: (item) => photoUrls.get(item) || '',
+            onPick: (text) => { void fill(text); },
+            onPop: () => playReaderUiSfx('message'),
+            onTap: () => {
+                const live = state.activeReader;
+                if (live !== current || overlay.getAttribute('data-igs-cg-only') === '1') return;
+                if (current.hidden) { current.controller.toggleHidden(); return; }
+                if (state.activeSettings) { closeSettings(); return; }
+                void handleReaderAction('next');
+            },
+        });
     }
 
     // 第一个 AI 楼：兜底帖子从这里起算。
@@ -3789,12 +4061,14 @@ ${row.key}`;
         for (const row of forumRowsIn.slice(0, log.fresh ? 0 : index + 1)) {
             const key = row.key && row.key === floor.userKey ? FORUM_USER_KEY : row.key;
             if (!key || key === posterKey || askedKeys[key] || !threadAlias[key] || pendingAlias.some((p) => p.key === key)) continue;
-            pendingAlias.push({ key, label: key === FORUM_USER_KEY ? 'User' : key, code: threadAlias[key] });
+            pendingAlias.push({ key, label: key === FORUM_USER_KEY ? 'User' : key, code: threadAlias[key], real: key === FORUM_USER_KEY ? '' : key });
         }
         const threadId = thread ? thread.id : '';
         const onAlias = (key, text) => {
-            const cur = forumRegistry.read();
-            const t = forumThreadById(cur, threadId);
+            let cur = forumRegistry.read();
+            let t = forumThreadById(cur, threadId);
+            // 登记里一时读不到本帖（聊天元数据暂不可用）时，用渲染这张卡时的登记兜底，别让点击悄悄失效。
+            if (!t && thread) { cur = data; t = forumThreadById(cur, threadId) || thread; }
             if (!t) { if (state.activeReader) rerenderActiveReader(); return; }
             const alias = { ...t.alias };
             const manual = { ...t.manual, alias: { ...t.manual.alias }, asked: { ...t.manual.asked, [key]: true } };
@@ -3820,7 +4094,7 @@ ${row.key}`;
             const mine = { sig: tailSig(messageId), replies: forumTailOf(plan, 3) };
             forumTails.set(`${chatId}:${messageId}`, mine);
             const kept = data.tails && data.tails[messageId];
-            const items = mine.replies.map((r) => ({ k: r.k, no: r.no, id: r.id, po: r.po === true, time: r.time || '', text: r.text, quote: r.quote || '', ref: r.ref || 0 }));
+            const items = mine.replies.map((r) => ({ k: r.k, no: r.no, id: r.id, po: r.po === true, time: r.time || '', ...(r.name ? { name: r.name } : {}), text: r.text, quote: r.quote || '', ref: r.ref || 0 }));
             if (items.length && !(kept && kept.sig === mine.sig && JSON.stringify(kept.items) === JSON.stringify(items))) {
                 data = forumWithTail(data, messageId, { sig: mine.sig, items });
                 if (forumRegistry.stage(data)) forumRegistry.flush();
@@ -3960,7 +4234,7 @@ ${row.key}`;
             onAnkeLock: (key, value) => ankeStore.put(key, value),
             ankeLockOf: (key) => ankeStore.get(key),
             floorKey: log.key,
-            sig: JSON.stringify([anke && { ...anke, lock: null }, rs.dialogSkin, settings.stickers && settings.stickers.disabled, settings.stickers && settings.stickers.set, settings.stickers && settings.stickers.overrides, rs.myPhone, rs.chatShow, threadAlias, thread && thread.names, thread && thread.titles, marks.start, marks.retitle, data.board, poster, settings.mood, settings.quote, aiReplies, prevReplies, chainTail, settings.othersThoughts, settings.perPost, settings.replies, poId, settings.foldNsfw, [...images].map(([i, img]) => `${i}:${img.url}`)]),
+            sig: JSON.stringify([anke && { ...anke, lock: null }, rs.dialogSkin, rs.bilingual, rs._bilingualDisplay, settings.stickers && settings.stickers.disabled, settings.stickers && settings.stickers.set, settings.stickers && settings.stickers.overrides, rs.myPhone, rs.chatShow, threadAlias, thread && thread.names, thread && thread.titles, marks.start, marks.retitle, data.board, poster, settings.mood, settings.quote, aiReplies, prevReplies, chainTail, settings.othersThoughts, settings.perPost, settings.replies, poId, settings.foldNsfw, [...images].map(([i, img]) => `${i}:${img.url}`)]),
             rows, plan, chainTail, pendingAlias, onAlias, images, shotOf,
             board: forumBoardOf(data, worldview),
             threadNo: (() => { const froms = thread ? (data.timeline || []).filter((e) => e.thread === thread.id).map((e) => Number(e.from)).filter(Number.isFinite) : []; return froms.length ? forumNo(chatId, Math.min(...froms), 0) : (plan[0] ? plan[0].no : ''); })(),
@@ -4074,8 +4348,8 @@ ${row.key}`;
             renderTitleGate(current);
             return;
         }
-        const message = `上次读到 ${positionLabel(last)}${unread ? `，后面还有 ${unread} 楼没读` : ''}。\n接着上次阅读的地方，还是阅读最新一层？`;
-        const resume = await pageModal.confirm(message, { okLabel: '继续上次', cancelLabel: '最新一层' });
+        const message = `上次读到 ${positionLabel(last)}${unread ? `，后面还有 ${unread} 楼没读` : ''}。\n接着上次阅读的地方，还是阅读最新楼？`;
+        const resume = await pageModal.confirm(message, { okLabel: '继续上次', cancelLabel: '最新楼' });
         if (state.activeReader !== current || current.progressArmed) return;
         if (!resume) {
             updateMountedReader(current.snapshot);
@@ -4088,7 +4362,7 @@ ${row.key}`;
         const at = Date.now();
         if (at - progressRuntime.newFloorToastAt < 20000) return;
         progressRuntime.newFloorToastAt = at;
-        writeToast('最新楼有更新。正在读旧楼，不打扰你；要看最新请在目录点「最新」');
+        writeToast('有新回复啦，想看可点目录里的「最新」');
     }
 
     function currentChatIdText() {
@@ -4190,6 +4464,7 @@ ${row.key}`;
         const current = state.activeReader;
         const overlay = current && current.dom && current.dom.overlay;
         if (!overlay || !overlay.ownerDocument || !options.cgGallery) return { ok: false, reason: 'cg-gallery-unavailable' };
+        ensureReaderFeatureStyle(overlay.ownerDocument, 'panels');
         const panel = createCgGalleryPanel(overlay.ownerDocument, {
             service: options.cgGallery,
             storage: (options.global || globalThis).localStorage,
@@ -4197,7 +4472,7 @@ ${row.key}`;
             confirm: (message) => pageModal.confirm(message),
             onReroll: (entry) => {
                 const service = options.illustrations;
-                if (!service || typeof service.rerollSlot !== 'function') return Promise.resolve({ ok: false, error: '当前未接入单张重画' });
+                if (!service || typeof service.rerollSlot !== 'function') return Promise.resolve({ ok: false, error: '暂不支持单张重画' });
                 return service.rerollSlot({ chatId: entry.chatId, messageId: entry.messageId, swipeId: entry.swipeId, slot: entry.slot });
             },
             onJump: (entry) => {
@@ -4228,15 +4503,15 @@ ${row.key}`;
         if (!current) return { ok: false, reason: 'reader-not-open' };
         const content = current.snapshot && current.snapshot.content || {};
         if (!content.illustrationActive || !content.illustrationUrl || !content.illustrationSlot) {
-            writeToastSafe('当前页没有可清扫的 CG。');
+            writeToastSafe('当前页没有可删除的 CG');
             return { ok: true, reason: 'no-current-cg', removed: false, rendered: false };
         }
         const service = options.illustrations;
         if (!service || typeof service.clearIllustration !== 'function') {
-            writeToastSafe('当前未接入 CG 清扫能力。');
+            writeToastSafe('暂不支持删除当前 CG');
             return { ok: false, reason: 'clear-unavailable', removed: false, rendered: false };
         }
-        if (!(await pageModal.confirm('清扫当前这张 CG？正文里对应的挂载点会一起删掉。'))) {
+        if (!(await pageModal.confirm('确定删除当前这张 CG？正文中对应的插图标记也会一并移除。'))) {
             return { ok: true, reason: 'cancelled', removed: false, rendered: false };
         }
         const messageId = current.contentMessageId != null ? current.contentMessageId : current.payload.messageId;
@@ -4253,11 +4528,11 @@ ${row.key}`;
             },
         });
         if (result.ok) {
-            writeToastSafe(result.removed ? '当前 CG 已清扫。' : '当前页没有可清扫的 CG。');
+            writeToastSafe(result.removed ? '已删除当前 CG' : '当前页没有可删除的 CG');
         } else if (result.removed) {
-            writeToastSafe('当前 CG 已删除，但界面重绘失败，请重新加载。');
+            writeToastSafe('当前 CG 已删除，画面未能自动刷新，请点「重新加载」');
         } else {
-            writeToastSafe(`清扫当前 CG 失败：${result.reason || '未知错误'}`);
+            writeToastSafe(`删除当前 CG 失败：${result.reason || '未知错误'}`);
         }
         return result;
     }
@@ -4271,7 +4546,7 @@ ${row.key}`;
         if (!current) return { ok: false, reason: 'reader-not-open' };
         const target = readManualFloor(current);
         if (target.floor && /(?:\[igs-img:|<IMG>)/i.test(target.floor.text)) {
-            if (!(await pageModal.confirm('重写本楼提示词，并重画全部 CG？原来的图和挂载点都会换掉。'))) {
+            if (!(await pageModal.confirm('重写本楼提示词并重画全部 CG？原有插图和插图标记都会替换。'))) {
                 return { ok: true, reason: 'cancelled' };
             }
             return runManualIllustration({ reroll: true });
@@ -4291,12 +4566,12 @@ ${row.key}`;
         if (!current) return { ok: false, reason: 'reader-not-open' };
         const content = current.snapshot && current.snapshot.content || {};
         if (!content.illustrationSlot) {
-            writeToastSafe('当前页没有可重画的 CG。');
+            writeToastSafe('当前页没有可重画的 CG');
             return { ok: true, reason: 'no-current-cg' };
         }
         const service = options.illustrations;
         if (!service || typeof service.rerollSlot !== 'function') {
-            writeToastSafe('当前未接入单张重画。');
+            writeToastSafe('暂不支持单张重画');
             return { ok: false, reason: 'reroll-unavailable' };
         }
         if (!skipConfirm && !(await pageModal.confirm('只重画这一张？提示词不变。'))) {
@@ -4320,8 +4595,8 @@ ${row.key}`;
             });
             if (state.activeReader === current) {
                 if (!result || result.ok === false) imageNotice('error', `重画失败：${(result && result.error) || '未返回具体原因'}`);
-                else if (result.reason === 'not-eligible') imageNotice('warn', '请打开当前聊天最新的非空 AI 楼层');
-                else imageNotice('success', '这一张已重画。');
+                else if (result.reason === 'not-eligible') imageNotice('warn', '请先切到最新的 AI 回复楼层');
+                else imageNotice('success', '这一张已重画');
             }
             current.imageFailureReason = result && result.ok !== false ? '' : retryFailureReason(result);
             return result || { ok: false, reason: 'error' };
@@ -4360,7 +4635,7 @@ ${row.key}`;
         if (!content.illustrationSlot || !content.illustrationActive || !content.illustrationUrl)
             return { ok: false, reason: 'no-current-cg', error: '当前页没有已保存的 IGS CG' };
         if (!service?.redrawConsistency || !service?.acceptConsistency || !service?.cancelConsistency) {
-            imageNotice('warn', '当前未接入角色一致性重绘。');
+            imageNotice('warn', '暂不支持角色一致性重绘');
             return { ok: false, reason: 'consistency-unavailable' };
         }
         if (current.consistencyTask) {
@@ -4393,7 +4668,7 @@ ${row.key}`;
                 if (result?.ok && result.reason === 'accepted') {
                     rerenderActiveReader();
                     imageNotice(result.warning ? 'warn' : 'success', result.warning
-                        ? 'CG 已保存，目录或显示同步需刷新重试。' : '角色一致性候选已接受。');
+                        ? 'CG 已保存，列表或画面同步需刷新重试' : '已替换为重绘后的 CG');
                 } else if (result?.reason !== 'cancelled') {
                     imageNotice('warn', result?.error || `一致性重绘未保存：${result?.reason || '未知原因'}`);
                 }
@@ -4413,10 +4688,10 @@ ${row.key}`;
         if (!current) return { ok: false, reason: 'reader-not-open' };
         const service = options.illustrations;
         if (!service || typeof service.clearFloorIllustrations !== 'function') {
-            writeToastSafe('当前未接入本楼清扫。');
+            writeToastSafe('暂不支持清空本楼 CG');
             return { ok: false, reason: 'clear-unavailable' };
         }
-        if (!(await pageModal.confirm('清扫本楼全部 CG？正文里的挂载点会一起删掉，不会马上重画。'))) {
+        if (!(await pageModal.confirm('确定清空本楼全部 CG？正文中的插图标记也会一并移除，不会自动重画。'))) {
             return { ok: true, reason: 'cancelled' };
         }
         const messageId = current.contentMessageId != null ? current.contentMessageId : current.payload.messageId;
@@ -4428,9 +4703,9 @@ ${row.key}`;
         });
         if (state.activeReader === current) {
             rerenderActiveReader();
-            if (result && result.ok && result.reason === 'cleared') writeToastSafe('本楼 CG 已清扫。');
-            else if (result && result.ok) writeToastSafe('本楼没有可清扫的 CG。');
-            else writeToastSafe(`清扫本楼失败：${(result && result.reason) || '未知错误'}`);
+            if (result && result.ok && result.reason === 'cleared') writeToastSafe('已清空本楼 CG');
+            else if (result && result.ok) writeToastSafe('本楼没有可清空的 CG');
+            else writeToastSafe(`清空本楼 CG 失败：${(result && result.reason) || '未知错误'}`);
         }
         return result || { ok: false, reason: 'error' };
     }
@@ -4441,7 +4716,7 @@ ${row.key}`;
             ? options.getIllustrationSource(messageId) : null;
         // 工具栏按阅读器当前楼层出图：续读停在旧楼就画旧楼，不再要求最新楼。
         if (!floor || !floor.isAi || !floor.chatId || !String(floor.text || '').trim()) {
-            return { messageId, reason: 'not-eligible', message: '当前楼层不是非空的 AI 回复' };
+            return { messageId, reason: 'not-eligible', message: '当前楼层没有可处理的 AI 回复' };
         }
         const identity = current.illustrationIdentity;
         if (!identity || floor.chatId !== identity.chatId || floor.swipeId !== identity.swipeId
@@ -4488,7 +4763,7 @@ ${row.key}`;
                 : await service.processMessage(Number(target.messageId), { manual: true });
             const skipped = {
                 disabled: '请在设置「模型与提示词 › 画师与模型」开启 NSFW 或过场插图并保存',
-                'not-eligible': '当前楼层不是最新的非空 AI 回复',
+                'not-eligible': '请先切到最新的 AI 回复楼层',
                 'nothing-missing': '本楼插图都已生成',
                 'not-selected': (result && result.why) || '本楼不需要插图',
             };
@@ -4544,17 +4819,17 @@ ${row.key}`;
             const skipped = {
                 disabled: '请在设置中开启自动背景或自动立绘并保存',
                 'scene-assets-disabled': '请在设置中开启场景素材并保存',
-                'not-eligible': '当前楼层不是最新的非空 AI 回复',
-                'nothing-missing': '本楼已有可用素材，或时段差分已跳过、已丢弃，无需重复生成',
+                'not-eligible': '请先切到最新的 AI 回复楼层',
+                'nothing-missing': '本楼素材已齐全，无需重复生成',
             };
             if (!result || !result.ok) {
-                feedback('error', `补全素材失败：${result && result.error || '素材生成失败（未返回具体原因）'}`);
+                feedback('error', `补全素材失败：${(result && result.error) || '未返回具体原因'}`);
             } else if (result.reason === 'already-decided') {
-                feedback('warn', '补全素材已跳过：当前楼层已处理，请等待当前任务完成后重试');
+                feedback('warn', '补全素材已跳过：本楼正在处理或已完成');
             } else if (skipped[result.reason]) {
                 return skip(result || { ok: false, reason: 'error' }, `补全素材已跳过：${skipped[result.reason]}`);
             } else {
-                feedback('success', `补全素材完成：已生成 ${result.count || 0} 项，立绘在「角色 › 角色」、背景在「场景 › 待确认」查看与入库`);
+                feedback('success', `已生成 ${result.count || 0} 项素材，可在「角色」与「场景 › 待确认」中查看入库`);
             }
             return result || { ok: false, reason: 'error' };
         } catch (error) {
@@ -4569,7 +4844,7 @@ ${row.key}`;
         const current = state.activeReader;
         if (!current) return { ok: false, reason: 'reader-not-open' };
         if (typeof options.regenerateImage !== 'function') {
-            writeToast('当前未接入图片重画能力。');
+            writeToast('暂不支持重画图片');
             return { ok: false, reason: 'provider-not-enabled' };
         }
         if (current.regenPending) {
@@ -4602,7 +4877,7 @@ ${row.key}`;
             current.payload.imageState = cloneData(result.imageState);
             rerenderActiveReader();
         }
-        if (result && result.ok !== false) imageNotice('success', '背景图已更新。');
+        if (result && result.ok !== false) imageNotice('success', '图片已更新');
         else imageNotice('error', `重新生图失败：${describeRegenFailure(result && result.reason)}`);
         return result;
     }
@@ -4654,7 +4929,7 @@ ${row.key}`;
         tableData.invalidate();
         const result = await options.openViewerFromMessage(messageId, current.mode, { startAtEnd: false, turnOffset });
         if (!result || result.ok === false) {
-            writeToast('重新加载失败。');
+            writeToast('重新加载失败');
             return result || { ok: false, reason: 'reload-failed' };
         }
         const next = state.activeReader;
@@ -4663,7 +4938,7 @@ ${row.key}`;
             next.index = Math.min(keepIndex, Math.max(0, segments.length - 1));
             rerenderActiveReader();
         }
-        writeToast('已重新加载。');
+        writeToast('已重新加载');
         return { ok: true, reloaded: true, messageId };
     }
 
@@ -4673,7 +4948,7 @@ ${row.key}`;
         sourceCache.invalidate();
         tableData.invalidate();
         if (typeof options.collectMessageImages !== 'function') {
-            writeToast('图片收集不可用。');
+            writeToast('当前无法加载图片');
             return { ok: false, reason: 'collect-not-available' };
         }
         const overlay = current.dom && current.dom.root || (options.global || globalThis).document && (options.global || globalThis).document.querySelector('#igs-overlay');
@@ -4712,14 +4987,14 @@ ${row.key}`;
             // 图片没扫到也要应用正文重扫并回到第一页。
             current.index = 0;
             rerenderActiveReader();
-            writeToast('已刷新正文（未扫描到图片）。');
+            writeToast('已刷新正文（未找到图片）');
             return imageResult || { ok: false, reason: 'rescan-failed' };
         }
         const nextBoundCount = countBoundImageSlots(imageResult);
         current.payload.imageState = cloneData(imageResult);
         current.index = 0;
         rerenderActiveReader();
-        writeToast(`已刷新：绑定 ${nextBoundCount}/${imageResult.expectedCount || imageResult.count || 0} 张图。`);
+        writeToast(`已刷新，已加载 ${nextBoundCount}/${imageResult.expectedCount || imageResult.count || 0} 张图`);
         return { ok: true, boundCount: nextBoundCount, imageState: imageResult };
     }
 
@@ -4738,8 +5013,8 @@ ${row.key}`;
             url: context.currentUrl,
         });
         writeToast(resolveReaderActionToast(result, {
-            success: '背景图保存命令已发出。',
-            fallback: '当前背景图不可保存。',
+            success: '已开始保存图片',
+            fallback: '当前图片无法保存',
         }));
         return result;
     }
@@ -4899,14 +5174,14 @@ ${row.key}`;
             const kept = new Map([...results].filter(([word]) => still.includes(word)));
             const saved = commitAutoMoodGroups(applyMoodAssignments(live.groups, kept));
             if (!saved || saved.ok === false) {
-                reportMoodAuto('归类失败，新情绪仍留在待确认。');
+                reportMoodAuto('归类失败，新情绪仍留在待确认');
                 return;
             }
             for (const word of still) removeMoodReview(storage, word);
             if (state.activeReader) rerenderActiveReader();
-            reportMoodAuto(state.activeSettings ? `已归入 ${still.length} 个新情绪。` : `已把 ${still.length} 个新情绪归入情绪组。`);
+            reportMoodAuto(state.activeSettings ? `已归入 ${still.length} 个新情绪` : `已把 ${still.length} 个新情绪归入情绪组`);
         } catch {
-            if (!moodAutoDisposed) reportMoodAuto('归类失败，新情绪仍留在待确认。');
+            if (!moodAutoDisposed) reportMoodAuto('归类失败，新情绪仍留在待确认');
         } finally {
             moodAutoRunning = false;
             if (moodAutoAgain && !moodAutoDisposed) {
@@ -4987,7 +5262,7 @@ ${row.key}`;
             }
             return;
         }
-        writeToast(`有新服装待确认：${fresh.map((f) => `「${f.character}」的「${f.word}」`).join('、')}。到「角色 › 待确认」里归入已有服装或新建。`, 4200);
+        writeToast(`有新服装待确认：${fresh.map((f) => `「${f.character}」的「${f.word}」`).join('、')}，可到「角色 › 待确认」处理`, 4200);
     }
 
     function buildReaderSnapshot(payload, mode, readerSettings, index = 0) {
@@ -5054,11 +5329,11 @@ ${row.key}`;
             scene.text, scene.formattedText, scene.speaker, payload.formattedText, payload.textSegments, payload.raw,
             payload.inheritedSceneState, payload.inheritedOutfits, payload.inheritedDread,
             payload.liveContext, payload.stormContext, payload.battleContext, readerSettings._sceneAssets,
-            JSON.stringify(readerSettings.systemRole), readerSettings.liveFx?.enabled === true,
-            JSON.stringify([readerSettings.liveFx?.darkAll, readerSettings.liveFx?.darkSkin, readerSettings.liveFx?.terminalTone]),
+            systemRolePrepareKey(readerSettings.systemRole), readerSettings.liveFx?.enabled === true,
+            readerSettings.liveFx?.darkAll, readerSettings.liveFx?.darkSkin, readerSettings.liveFx?.terminalTone,
             readerSettings.feedFx?.enabled === true, readerSettings.feedFx?.storm?.enabled !== false,
             readerSettings.cgHoldPages, userName, chatId,
-            JSON.stringify([readerSettings._live2d?.enabled, Object.keys(readerSettings._live2d?.bindings || {})]),
+            readerSettings._live2d?.enabled === true, live2dBindingsPrepareKey(readerSettings._live2d?.bindings),
         ], () => {
             // A matched exclusion must never be undone by stale scene/payload text.
             const enforceExcludedText = extracted.hasExcludedTextBlocks === true;
@@ -5212,7 +5487,7 @@ ${row.key}`;
         const { sceneStateForBg, sceneDread } = page;
         const inheritedSceneState = prepared.inheritedSceneState;
         const nsfwSpan = normalizeRomanceFxSettings(readerSettings.romanceFx).enabled ? page.nsfwSpan || null : null;
-        const pageFx = cloneData(page.fx);
+        const pageFx = clonePageFx(page.fx);
         decorateItemFx(pageFx, payload, segments, normalizedIndex, prepared, readerSettings);
         decorateGrowthFx(pageFx, payload, normalizedIndex, prepared, readerSettings);
         decorateCheckBadges(pageFx, payload, normalizedIndex, prepared, readerSettings);
@@ -5228,7 +5503,9 @@ ${row.key}`;
                 prepared.promiseRevision = tableData.revision;
                 prepared.promiseHistory = payload.promiseHistory;
             }
-            pageFx.promiseDue = cloneData(prepared.promiseDue);
+            pageFx.promiseDue = Array.isArray(prepared.promiseDue)
+                ? prepared.promiseDue.map((item) => (item && typeof item === 'object' ? { ...item } : item))
+                : prepared.promiseDue;
         }
         // 对手立绘：素材模式下按对手名取默认立绘，供遭遇演出与打对手的出招使用；找不到就不显示。
         const battleContext = payload.battleContext || null;
@@ -5718,7 +5995,8 @@ ${row.key}`;
         const doc = messageDoc || rootDoc;
         if (!doc) return null;
         bindImageCacheDocument(doc, options.media?.cache);
-        ensureStyleTag(doc, 'igs-overlay-style', getOriginalReaderStyleText());
+        ensureStyleTag(doc, 'igs-overlay-style', getCoreReaderStyleText());
+        syncReaderFeatureStyles(doc, snapshot);
         const existing = doc.getElementById('igs-overlay');
         if (existing) existing.remove();
 
@@ -6354,7 +6632,7 @@ ${row.key}`;
             // 刚进这一楼、停在楼首且不在生成中：自动播第一批（第一行也走出字）。
             logRows.enteredKey = logRows.key;
             logRows.fresh = Number(current.index) === 0 && !logRows.running && !current.awaitingReply && current.streamPhase === 'idle';
-            const showAll = readerKindOf(current) === 'forum' && forumSettingsOf(snapshot.readerSettings || {}).perTap >= 1e6 && !logRows.running && !current.awaitingReply && current.streamPhase === 'idle';
+            const showAll = ['forum', 'comm'].includes(readerKindOf(current)) && (readerKindOf(current) === 'comm' ? commSettingsOf : forumSettingsOf)(snapshot.readerSettings || {}).perTap >= 1e6 && !logRows.running && !current.awaitingReply && current.streamPhase === 'idle';
             if (showAll) {
                 logRows.fresh = false;
                 let last = logRows.rows.length - 1;
@@ -6373,7 +6651,9 @@ ${row.key}`;
             }, 0);
         }
         const renderSnapshot = current.logReaderActive ? logRenderSnapshot(logSceneSnapshot(current, snapshot)) : snapshot;
-        if (current.dom.overlay) applyReaderSnapshotToDom(current.dom.overlay, renderSnapshot, current, {
+        if (current.dom.overlay) {
+            syncReaderFeatureStyles(current.dom.overlay.ownerDocument, renderSnapshot, current);
+            applyReaderSnapshotToDom(current.dom.overlay, renderSnapshot, current, {
             hasActiveSettings: () => Boolean(state.activeSettings),
             closeSettings,
             handleReaderAction,
@@ -6396,6 +6676,7 @@ ${row.key}`;
             onCgPortraitMove: (statusHud) => saveReaderSettingsPatch({ statusHud }),
             onLivePortraitMove: (liveFx) => saveReaderSettingsPatch({ liveFx }),
         });
+        }
         syncLogLayer(current, snapshot);
         syncScrubber(current, snapshot);
         // 首次挂载时阅读器可能还没量出尺寸：量出来后判断变了就补渲染一次（每次打开只补一次）。
@@ -6473,17 +6754,20 @@ ${row.key}`;
         const persisted = Boolean(floorEntry) && !panelOpen && sessionMatchesEntry(unfinishedCombatState(combatSession), floorEntry);
         probe.returnTag = probe.returnTag || persisted;
         const showTag = persisted ? floorEntry : entry && state.combatReturnKey === entry.key ? entry : null;
+        if (showTag) ensureReaderFeatureStyle(overlay.ownerDocument, 'combat-panel');
         syncCombatEntry(overlay, showTag, { skin, onOpen: () => openCombatPanel(current, showTag), onFail: (r) => notifyCombatOpenFail(r) });
         const prepared = snapshot[preparedFloorKey];
         const pageNow = prepared && prepared.pages ? prepared.pages[Number(snapshot.content && snapshot.content.currentIndex) || 0] : null;
         const launchable = Boolean(intimate) && combatSettings.intimate.launch && intimate.newRise && !intimate.fought && !intimate.ageBlocked && !intimate.launch
             && !floorEntry && !panelOpen && pageIsIntimateRise(pageNow);
+        if (launchable) ensureReaderFeatureStyle(overlay.ownerDocument, 'combat-panel');
         syncIntimateLaunch(overlay, launchable ? { skin, onLaunch: () => launchIntimate(current, snapshot, floor, Number(messageId)) } : null);
         // 悬浮「返回战斗」：有未打完的战斗、没有面板开着、原位置没有小标签时显示（小标签与它指向同一件事，不重复）。
         // 本楼有更晚的开战标签时，旧的未发送战斗会被新战斗顶替，不再提示返回。
         const unfinishedRaw = combatSettings.enabled && !showTag && !anyPanelOpen(current.dom)
             ? unfinishedCombatState(typeof options.getCombatSession === 'function' ? options.getCombatSession() : null) : null;
         const unfinished = unfinishedRaw && floorEntry && Number(floorEntry.messageId) > Number(unfinishedRaw.anchor.messageId) ? null : unfinishedRaw;
+        if (unfinished) ensureReaderFeatureStyle(overlay.ownerDocument, 'combat-panel');
         syncCombatResume(overlay, unfinished ? { kind: unfinished.kind, skin, onResume: () => resumeCombatFromReader() } : null);
         // 开战标签翻到末页即自动打开对阵界面（战斗与日常挑战相同）；只记成功打开的，地图、资料或构筑面板开着时不记，等下一次渲染再弹。
         // 设置页「返回战斗」：同一开战楼有未结束会话时，不论是否自动打开过、在哪一页，都直接续打（2 分钟内有效）。
@@ -6535,6 +6819,9 @@ ${row.key}`;
         const dom = current && current.dom;
         if (!dom || !dom.overlay || !entry) return { ok: false, reason: 'combat-entry-missing' };
         if (dom.mapController.isOpen() || dom.recordController.isOpen() || dom.combatDeckController?.isOpen() || dom.originPageController?.isOpen()) return { ok: false, reason: 'panel-open' };
+        ensureReaderFeatureStyle(dom.overlay.ownerDocument, 'panels');
+        ensureReaderFeatureStyle(dom.overlay.ownerDocument, 'combat-fx');
+        ensureReaderFeatureStyle(dom.overlay.ownerDocument, 'combat-panel');
         const menu = dom.overlay.querySelector?.('#igs-hud-record-menu');
         if (menu && !menu.hasAttribute('hidden')) menu.setAttribute('hidden', '');
         state.combatLastEntry = entry;
@@ -6684,7 +6971,7 @@ ${row.key}`;
         if (next.effect === 'save' || next.effect === 'save-start') {
             const saved = saveTitlePick(next.pick);
             if (!saved || saved.ok === false) {
-                writeToast('世界风格没有保存成功，请稍后再试。');
+                writeToast('世界风格保存失败，请稍后重试');
                 renderTitleGate(current);
                 return saved;
             }
@@ -7004,7 +7291,7 @@ ${row.key}`;
         let updated;
         try { updated = await service.setStatus(item.key, 'discarded'); } catch { updated = { ok: false }; }
         if (!updated || updated.ok === false) {
-            writeToastSafe('重画未开始：原图丢弃失败，原图保持不变');
+            writeToastSafe('无法丢弃原图，重画已取消');
             return updated || { ok: false, reason: 'generated-asset-status-failed' };
         }
         if (state.activeReader) rerenderActiveReader();
@@ -7043,7 +7330,7 @@ ${row.key}`;
         const library = write.owner ? root.cards?.[write.owner] || {} : root;
         const plan = revertProfileWrite(library, write);
         if (!plan.changed) return;
-        const parts = [plan.dna && 'DNA', plan.outfit && `衣装「${plan.outfit}」`].filter(Boolean).join('与');
+        const parts = [plan.dna && '外貌设定', plan.outfit && `服装「${plan.outfit}」`].filter(Boolean).join('与');
         const confirmed = await pageModal.confirm(`是否一并清空生成这张图时写入的「${write.character}」${parts}？`,
             { okLabel: '一并清空', cancelLabel: '保留' });
         if (!confirmed) return;
@@ -7053,7 +7340,7 @@ ${row.key}`;
             Object.assign(assets, live.patch);
             return { ok: true };
         }, { character: write.character });
-        writeToastSafe(done && done.ok !== false ? `已清空「${write.character}」本次写入的${parts}` : '资料清空未完成，原资料保持不变');
+        writeToastSafe(done && done.ok !== false ? `已清空「${write.character}」本次写入的${parts}` : '未能清空资料，原有设定未变动');
     }
 
     async function resolveGeneratedReview(item, status, name) {
@@ -7097,7 +7384,7 @@ ${row.key}`;
                 const failure = result?.ok === false ? result
                     : { ok: false, reason: 'DNA_ADOPTION_CONFLICT' };
                 // 入库核验的报错走 alert 回调；面板入口没有弹窗，必须提示出来，否则看起来像点了没反应。
-                writeToastSafe(adoptionError || failure.error || '素材入库未完成，原资料保持不变');
+                writeToastSafe(adoptionError || failure.error || '素材入库失败，原有设定未变动');
                 return failure;
             }
             if (activeSettings) rerenderSettings();
@@ -7398,18 +7685,18 @@ function clearReaderToast(current) {
 }
 
 const REGEN_FAILURE_TEXT = Object.freeze({
-    'provider-not-enabled': '当前图像来源无法重画，请在设置「API配置 › 生图API」选择 IGS 内置 NAI 或数据库生图插件并填好配置',
+    'provider-not-enabled': '当前生图来源不支持重画，请在「API配置 › 生图API」选择内置 NAI 或数据库生图并完成配置',
     'invalid-message-id': '找不到当前楼层',
-    'regen-failed': '请求出错',
-    'regen-button-not-found': '当前楼层没有找到插图插件的生图按钮。若未安装智绘姬，请在设置「API配置 › 生图API」改选 IGS 内置 NAI 或数据库生图插件',
-    'image-poll-timeout': '已点击插图插件的生图按钮，但等待超时仍没有新图片，请检查该插件是否正常工作',
+    'regen-failed': '重画请求失败',
+    'regen-button-not-found': '当前楼层未找到插图插件的重画按钮；如未安装智绘姬，请在「API配置 › 生图API」改选内置 NAI 或数据库生图',
+    'image-poll-timeout': '已触发插图插件重画，但等待超时未获取到新图，请检查插件状态',
 });
 
 function describeRegenFailure(reason) {
     const text = String(reason || '').trim();
-    if (!text) return '没有拿到新图片';
+    if (!text) return '未能获取新图片';
     if (REGEN_FAILURE_TEXT[text]) return REGEN_FAILURE_TEXT[text];
-    return /^[a-z0-9-]+$/i.test(text) ? `没有拿到新图片（${text}）` : text;
+    return /^[a-z0-9-]+$/i.test(text) ? '未能获取新图片，请稍后重试' : text;
 }
 
 function resolveReaderActionToast(result, messages) {

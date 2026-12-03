@@ -3,6 +3,9 @@ import { requireMediaCache } from '../../media/media-cache-owner.js';
 import { imageBackendMethod } from '../backend-methods.js';
 
 import { floorHasEventCg } from '../../scene/event-cg.js';
+import { resolveBackgroundAsset } from '../../scene/asset-match.js';
+import { COMM_TAGS } from '../../visual/igs-ui/comm-reader-lines.js';
+import { COMM_PHOTO_EVERY } from '../../visual/igs-ui/comm-reader-model.js';
 import { numberParagraphs, formatNumberedParagraphs, insertMarkers, insertMarkersAtAnchors, findAnchorInsertIndex, appendedTail, reattachTail, transplantMarkers } from './marker-placer.js';
 import { normalizeImageMarkerLayout } from '../../scene/image-marker-layout.js';
 import { MIN_AUTO_IMAGE_BODY_CHARS, floorBodyLength } from './floor-body-length.js';
@@ -380,6 +383,41 @@ export function createAutoIllustrationService(deps) {
         return backend;
     }
 
+    // 通讯模式：出图只认 AI 写的照片标签 [igs-comm-photo:类型|描述]，不再按过场概率与 NSFW 判定。
+    // 返回 null（不在通讯模式或已屏蔽生图）或 { rate }；rate 为 off 时本楼不出图。
+    function commPhotoMode() {
+        let value = null;
+        try { value = typeof deps.getCommPhoto === 'function' ? deps.getCommPhoto() : null; } catch (_) { value = null; }
+        if (!value) return null;
+        return { rate: Object.prototype.hasOwnProperty.call(COMM_PHOTO_EVERY, value.rate) ? value.rate : 'normal' };
+    }
+    // 本楼要出图的照片：每条消息约 COMM_PHOTO_EVERY 条配一张（至少一张）；风景照在素材库已有对应背景时直接用背景，不生成。
+    function commPhotoPicks(numbered, rate) {
+        const every = COMM_PHOTO_EVERY[rate] || 0;
+        if (!every) return [];
+        const one = new RegExp(COMM_TAGS.photo.re.source);
+        const found = [];
+        let messages = 0;
+        for (const paragraph of numbered.paragraphs) {
+            const m = one.exec(paragraph.text);
+            if (m) found.push({ at: paragraph.no, kind: m[1] || '其他', desc: String(m[2] || '').trim() });
+            else if (!/\[igs-comm-/i.test(paragraph.text)) messages += 1;
+        }
+        const assets = readSceneAssets();
+        const scene = numbered.scenes[numbered.scenes.length - 1];
+        const hasBackground = Boolean(scene && assets.enabled && ['user', 'library'].includes(
+            resolveBackgroundAsset({ scene: scene.scene, time: scene.time, nsfw: false }, { sceneAssets: assets }).source));
+        return found.filter((photo) => !(photo.kind === '风景' && hasBackground)).slice(0, Math.max(1, Math.floor(messages / every)));
+    }
+    // 副 LLM 自己选的挂载段按顺序改回照片标签所在段。
+    function pinToPhotos(entries, photos) {
+        [...entries].sort((a, b) => a.at - b.at).forEach((entry, i) => { if (photos[i]) entry.at = photos[i].at; });
+    }
+    function commPhotoRequirement(photos) {
+        const list = photos.map((p) => `${p.at}. ${p.kind}｜${p.desc}`).join(' / ');
+        return `本楼是即时通讯，每张图是对方发来的照片，不是剧情插画；每张只能挂在下列段落（段号. 类型｜描述）：${list}。按各段的类型与描述作画；风景与物品不画人物。`;
+    }
+
     function decide(s, isNsfw, manual = false) {
         if (isNsfw) return s.nsfwEnabled ? { kind: 'nsfw', want: s.nsfwCount, exact: true } : null;
         if (s.interludeEnabled && (manual || random() * 100 < s.interludeProbability)) {
@@ -489,8 +527,8 @@ export function createAutoIllustrationService(deps) {
                 const matched = Number.isFinite(found.anchorIndex);
                 if (matched) unsafeAnchors++; else unmatchedAnchors++;
                 report('warn', `第 ${messageId} 楼第 ${item.slotId} 张${matched
-                    ? '生成点已命中正文，但无法在完整结构之后安全插入'
-                    : '没有能对上正文的生成点'}，跳过`);
+                    ? '插图位置已命中正文，但暂时无法安全插入到合适段落'
+                    : '未能在正文中找到对应的插图位置'}，已跳过`);
                 continue;
             }
             const slot = Number(item.slotId);
@@ -520,9 +558,9 @@ export function createAutoIllustrationService(deps) {
         }
         if (!slots.length) {
             const error = unsafeAnchors
-                ? unmatchedAnchors ? `生成点均不可用（正文未命中 ${unmatchedAnchors} 个，无法安全插入 ${unsafeAnchors} 个）`
-                    : '生成点已命中正文，但没有安全的独占行插入位置'
-                : '数据库生图插件没有返回能对上正文的生成点';
+                ? unmatchedAnchors ? `插图位置均不可用（正文未匹配 ${unmatchedAnchors} 个，无法安全插入 ${unsafeAnchors} 个）`
+                    : '插图位置已命中正文，但找不到合适的段落插入位置'
+                : '数据库生图插件未返回能与正文对应的插图位置';
             await store.putFloor(key, { ...base, status: 'failed', error, updatedAt: now() });
             report('error', `第 ${messageId} 楼插图规划失败，未发送生图请求：${error}`);
             progress(floor, { phase: 'done' });
@@ -820,7 +858,8 @@ export function createAutoIllustrationService(deps) {
             && previous.kind !== 'none') return { ok: true, reason: 'already-decided' };
         // 不记成已处理：用户点「继续」把这楼写长后，下次渲染照常规划。
         const bodyChars = floorBodyLength(floor.text, sourceFilter());
-        if (!manual && bodyChars < minBodyChars) {
+        const comm = commPhotoMode();
+        if (!manual && !comm && bodyChars < minBodyChars) {
             report('info', `第 ${messageId} 楼跳过：正文只有 ${bodyChars} 字，少于 ${minBodyChars} 字不自动生图`);
             return { ok: true, reason: 'body-too-short' };
         }
@@ -840,14 +879,16 @@ export function createAutoIllustrationService(deps) {
         const presetCg = !numbered.isNsfw && typeof deps.getSceneAssets === 'function'
             && floorHasEventCg(floor.text, (deps.getSceneAssets() || {}).eventCgs);
         const decisionKey = JSON.stringify([stripIllustrationMarkers(floor.text), s.nsfwEnabled,
-            s.interludeEnabled, s.interludeProbability, numbered.isNsfw, Boolean(presetCg), bodyChars]);
+            s.interludeEnabled, s.interludeProbability, numbered.isNsfw, Boolean(presetCg), bodyChars, comm && comm.rate]);
         if (!manual && previous?.kind === 'none' && SETTLED_STATUSES.has(previous.status)
             && previous.decisionKey === decisionKey) return { ok: true, reason: 'already-decided' };
-        const decision = numbered.paragraphs.length && !presetCg ? decide(s, numbered.isNsfw, manual) : null;
+        const photos = comm ? commPhotoPicks(numbered, comm.rate) : null;
+        const decision = comm ? (photos.length ? { kind: 'interlude', want: photos.length, exact: true } : null)
+            : numbered.paragraphs.length && !presetCg ? decide(s, numbered.isNsfw, manual) : null;
         if (!decision) {
             await store.putFloor(key, { kind: 'none', status: 'done',
                 decisionKey, updatedAt: now() });
-            const why = !numbered.paragraphs.length ? '本楼没有可读正文' : presetCg ? '本楼命中 CG 库里的预置 CG'
+            const why = comm ? '通讯模式本楼没有需要出图的照片' : !numbered.paragraphs.length ? '本楼没有可读正文' : presetCg ? '本楼命中 CG 库里的预置 CG'
                 : (!numbered.isNsfw && !s.interludeEnabled ? '本楼未标记 NSFW 场景（需正文含 [igs-scene:场景|时间|天气|nsfw]），且未开启过场插图'
                     : '过场插图本次未触发（按触发概率随机）');
             report('info', `第 ${messageId} 楼跳过：${why}`);
@@ -863,7 +904,7 @@ export function createAutoIllustrationService(deps) {
         }
         const outfits = todayOutfits(messageId, floor.text, numbered.characters);
         if (backend.via === 'dbgen') return planDbgenCg(messageId, floor, key, s, expected, decision, base, outfits);
-        report('info', `第 ${messageId} 楼开始规划插图（${decision.kind === 'nsfw' ? 'NSFW' : '过场'}），正在请求副 LLM…`);
+        report('info', `第 ${messageId} 楼开始规划插图（${decision.kind === 'nsfw' ? 'NSFW' : '过场'}），正在请求备用模型…`);
         progress(floor, { phase: 'write' });
         await store.putFloor(key, { ...base, status: 'planning', updatedAt: now() });
         let plan;
@@ -888,6 +929,7 @@ export function createAutoIllustrationService(deps) {
                 characterDna: template ? [] : summarizeCharacterDna(numbered.characters, sceneAssets),
                 outfits,
                 frame: cgFramePrompt(cgSize(s)),
+                extra: photos ? commPhotoRequirement(photos) : '',
             });
             if (template) {
                 const offsetForEntry = entry => {
@@ -908,6 +950,7 @@ export function createAutoIllustrationService(deps) {
                 });
                 plan = written;
                 if (written.ok) {
+                    if (photos) pinToPhotos(written.captions, photos);
                     const ats = new Set();
                     const slots = [];
                     for (const entry of written.captions) {
@@ -939,17 +982,18 @@ export function createAutoIllustrationService(deps) {
                         paragraphCount: numbered.paragraphs.length } } },
                 parse: (reply) => parseIllustrationPlan(reply, { maxSlots: decision.want, paragraphCount: numbered.paragraphs.length }),
             }, s.llm);
+            if (!template && plan.ok && photos) pinToPhotos(plan.slots, photos);
             // 温和模式下 LLM 只给了构图，露骨 tag 在本地补上，不经过 LLM。
             if (!template && plan.ok && plan.soft) {
                 const extra = s.assets.templates.nsfwExtra || DEFAULT_ASSET_TEMPLATES.nsfwExtra;
                 plan.slots = plan.slots.map((slot) => ({ ...slot, scene: [extra, slot.scene].filter(Boolean).join(', ') }));
             }
         } catch (error) {
-            plan = { ok: false, error: `副 LLM 规划失败：${(error && error.message) || error}` };
+            plan = { ok: false, error: `备用模型规划失败：${(error && error.message) || error}` };
         }
-        // 张数不符时多则截断、少则照用，不再整层作废（NSFW 楼层副 LLM 常少给一张）。
+        // 张数不符时多则截断、少则照用，不再整层作废（NSFW 楼层备用模型常少给一张）。
         if (plan.ok && decision.exact && plan.slots.length !== decision.want) {
-            report('warn', `第 ${messageId} 楼副 LLM 返回了 ${plan.slots.length} 张，与设定的 ${decision.want} 张不符，按 ${Math.min(plan.slots.length, decision.want)} 张生成`);
+            report('warn', `第 ${messageId} 楼备用模型返回了 ${plan.slots.length} 张，与设定的 ${decision.want} 张不符，按 ${Math.min(plan.slots.length, decision.want)} 张生成`);
             plan.slots = plan.slots.slice(0, decision.want);
         }
         if (!plan.ok) {
@@ -968,10 +1012,10 @@ export function createAutoIllustrationService(deps) {
         const markedText = insertMarkers(floor.text, numbered.paragraphs, plan.slots);
         const placedSlots = slotsInText(markedText, plan.slots);
         for (const slot of plan.slots.filter(item => !placedSlots.includes(item))) {
-            report('warn', `第 ${messageId} 楼第 ${slot.slot} 张已选中第 ${slot.at} 段，但无法在完整结构之后安全插入，本张不出图`);
+            report('warn', `第 ${messageId} 楼第 ${slot.slot} 张已选中第 ${slot.at} 段，但找不到合适的插图插入位置，本张暂不出图`);
         }
         if (!placedSlots.length) {
-            const error = '生成点已选中正文段落，但没有安全的独占行插入位置';
+            const error = '已选中正文段落，但找不到合适的插图插入位置';
             await store.putFloor(key, { ...base, status: 'failed', error, updatedAt: now() });
             report('error', `第 ${messageId} 楼插图规划失败，未发送生图请求：${error}`);
             progress(floor, { phase: 'done' });
@@ -1132,7 +1176,7 @@ export function createAutoIllustrationService(deps) {
     async function processMessage(messageId, { manual = false, backfill = false } = {}) {
         const watch = !manual && !backfill;
         const s = settings();
-        if (!s.nsfwEnabled && !s.interludeEnabled) {
+        if (!s.nsfwEnabled && !s.interludeEnabled && !commPhotoMode()) {
             if (watch) settleFloorWatch(messageId, { ok: true, reason: 'disabled' });
             return { ok: true, reason: 'disabled' };
         }
@@ -1165,7 +1209,7 @@ export function createAutoIllustrationService(deps) {
                 if (!latest?.isAi || !latest.isLatest || floorKeyOf(latest) !== key
                     || stripIllustrationMarkers(latest.text) === stripIllustrationMarkers(current.text)) break;
                 config = settings();
-                if (!config.nsfwEnabled && !config.interludeEnabled) break;
+                if (!config.nsfwEnabled && !config.interludeEnabled && !commPhotoMode()) break;
                 current = latest;
             } while (true);
             return result;
@@ -1326,7 +1370,7 @@ export function createAutoIllustrationService(deps) {
 
     async function rerollFloor(messageId) {
         const s = settings();
-        if (!s.nsfwEnabled && !s.interludeEnabled) return { ok: true, reason: 'disabled' };
+        if (!s.nsfwEnabled && !s.interludeEnabled && !commPhotoMode()) return { ok: true, reason: 'disabled' };
         const floor = withAnyFloor(messageHost.readFloor(messageId), true);
         if (!floor || !floor.isAi || !floor.chatId || !floor.text.trim()) return { ok: true, reason: 'not-eligible' };
         const key = floorKeyOf(floor);
@@ -1335,7 +1379,7 @@ export function createAutoIllustrationService(deps) {
             const oldSlots = await store.getSlots(key, { deferImages: true });
             const oldFloor = await store.getFloor(key);
             const removed = await removeMarkers(floor, null);
-            if (!removed.ok) return { ...removed, error: '无法改写本楼的 CG 挂载点' };
+            if (!removed.ok) return { ...removed, error: '无法更新本楼的 CG 标记' };
             const latest = withAnyFloor(messageHost.readFloor(messageId), true) || { ...floor, text: stripIllustrationMarkers(floor.text) };
             let result;
             try { result = await run(Number(messageId), latest, key, captured, true); }
@@ -1423,7 +1467,7 @@ export function createAutoIllustrationService(deps) {
         if (!written?.ok) return { ok: false, ...written, error: written?.error || 'CG 写词失败' };
         const entries = written.captions || [written];
         const entry = entries.find(item => Number(item.slotId) === 1) || entries[0];
-        if (!entry?.caption) return { ok: false, error: 'CG 写词没有交回画面' };
+        if (!entry?.caption) return { ok: false, error: 'CG 写词未返回可用画面描述' };
         const checked = template ? preflightCgCaption(entry, task.promptTask, context) : { ok: true };
         if (!checked.ok) return checked;
         const request = template
@@ -1431,7 +1475,7 @@ export function createAutoIllustrationService(deps) {
             : inheritImageTaskLease(entry, { caption: entry.caption, ...(backend.mode === 'nai' && { captionMode: 'final' }) });
         const result = await generateCaption({ ...request, size, imageKind: 'cg', promptKind: nsfw ? 'nsfwCg' : 'cg',
             description: text, signal: guarded.signal, shouldStart: guarded.shouldStart });
-        if (!result?.ok || !hasSlotImage(result)) return { ok: false, ...result, error: result?.error || '图像来源没有交回图片' };
+        if (!result?.ok || !hasSlotImage(result)) return { ok: false, ...result, error: result?.error || '图像来源未返回图片' };
         const sent = result.prompt || {};
         return { ok: true, dataUrl: result.dataUrl, size, request: description,
             prompt: { positive: String(sent.positive || ''), negative: String(sent.negative || '') } };

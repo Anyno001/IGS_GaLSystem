@@ -43,7 +43,8 @@ import { SETTINGS_NOTICE_MS, beginSettingsProgress, describeSettingsFailure, mar
 import { createSettingsDialogs } from './settings-dialog.js';
 import { captureSettingsFocus, restoreSettingsFocus } from './settings-focus.js';
 import { CLASSIC_DIALOG_THEME_DEFAULTS } from './classic-dialog-skin.js';
-import { SETTINGS_SEARCH_INDEX, buildSettingsSearchIndex, findSettingNode, renderSettingsSearchResults } from './settings-search.js';
+import { SETTINGS_SEARCH_INDEX, createSettingsSearchIndexBuilder, findSettingNode, renderSettingsSearchResults } from './settings-search.js';
+import { tryTogglePopupBridge } from '../../media/popup-bridge-unlock.js';
 import { isMatteEntry, isMatteQueryBlocked, isMatteUnlocked, tryToggleMatteUnlock } from '../../media/matte-unlock.js';
 import { eventToShortcut } from './reader-shortcuts.js';
 import { canMorph, morphChildren } from './settings-dom-morph.js';
@@ -65,6 +66,7 @@ import { refreshStatsWallets } from './stats-hero-card.js';
 import { refreshCocAlloc, refreshStatsBuildStatus } from './stats-settings-fields.js';
 import { ABILITY_KEYS, ABILITY_LABELS, MANUAL_BUILD, MANUAL_TOTAL } from '../../combat/abilities.js';
 import { BATTLE_MODE_PATH, COMBAT_PRESET_PATH, checkCombatExpansionReady, planBattleMode, planCombatPreset } from './combat-settings.js';
+import { PLAY_MODE_PAGES, PLAY_MODE_PATH, currentPlayMode, planPlayModeWrites } from './fx-settings-fields.js';
 import { ensureEnemyAtlas } from './combat-enemy-atlas.js';
 import { probeCombatTableSupport } from '../../data/shujuku/combat-tables.js';
 import { getAttachedOrigin, originChatStatus, runAttachedOriginOp } from './origin-attach.js';
@@ -387,41 +389,110 @@ export function createSettingsHost(deps) {
         return { ok: true };
     }
 
-    // 打开设置后趁空闲预建搜索索引，首次按键就不必同步渲染全部页面；关掉设置时取消未执行的预建。
-    function scheduleSearchIndexPrebuild(panel) {
-        const host = options.global || globalThis;
-        const run = () => {
-            panel.searchIndexIdle = null;
-            if (state.activeSettings !== panel || panel.searchIndex) return;
-            ensureSearchIndex();
-        };
-        if (typeof host.requestIdleCallback === 'function') {
-            const id = host.requestIdleCallback(run, { timeout: 4000 });
-            panel.searchIndexIdle = { cancel: () => { if (typeof host.cancelIdleCallback === 'function') host.cancelIdleCallback(id); } };
-        } else {
-            const id = setTimeout(run, 300);
-            if (id && typeof id.unref === 'function') id.unref();
-            panel.searchIndexIdle = { cancel: () => clearTimeout(id) };
+    function getCachedSearchIndex() {
+        const cache = state.settingsSearchIndexCache;
+        const matteUnlocked = isMatteUnlocked(options.global || globalThis);
+        if (cache && cache.matteUnlocked === matteUnlocked) return cache.index;
+        return null;
+    }
+
+    function storeSearchIndex(panel, index) {
+        const matteUnlocked = isMatteUnlocked(options.global || globalThis);
+        state.settingsSearchIndexCache = { index, matteUnlocked };
+        if (panel) {
+            panel.searchIndex = index;
+            panel.searchIndexBuilder = null;
         }
+        return index;
+    }
+
+    function getSearchIndexBuilder(panel) {
+        if (!panel.searchIndexBuilder) {
+            const cache = panel.normalizedDraftCache;
+            const indexDraft = (cache && cache.source === panel.draft && cache.revision === (panel.draftRevision || 0))
+                ? cache.value
+                : normalizeUnifiedSettings(panel.draft, undefined, { mutableSource: true });
+            panel.searchIndexBuilder = createSettingsSearchIndexBuilder((page) => renderPageForIndex(panel, page, indexDraft));
+        }
+        return panel.searchIndexBuilder;
+    }
+
+    // 打开设置后趁空闲分片预建搜索索引，每次只跑 1–2 页，避免阻塞主线程；完成后缓存在 state 上跨开合复用。
+    function scheduleSearchIndexPrebuild(panel) {
+        if (!panel || state.activeSettings !== panel) return;
+        const cached = getCachedSearchIndex();
+        if (cached) {
+            panel.searchIndex = cached;
+            return;
+        }
+        if (panel.searchIndex || panel.searchIndexIdle) return;
+        const host = options.global || globalThis;
+        const hasIdle = typeof host.requestIdleCallback === 'function';
+        const scheduleNext = (delay) => {
+            const run = (deadline) => {
+                panel.searchIndexIdle = null;
+                if (state.activeSettings !== panel || panel.searchIndex) return;
+                const hit = getCachedSearchIndex();
+                if (hit) { panel.searchIndex = hit; return; }
+                try {
+                    const builder = getSearchIndexBuilder(panel);
+                    const pagesPerSlice = hasIdle && deadline && typeof deadline.timeRemaining === 'function' && deadline.timeRemaining() >= 12 ? 2 : 1;
+                    if (builder.step(pagesPerSlice)) {
+                        storeSearchIndex(panel, builder.result);
+                        return;
+                    }
+                } catch (error) {
+                    try { console.warn('[IGS] 设置搜索索引构建失败：', error); } catch { /* 控制台不可用时忽略 */ }
+                    panel.searchIndexBuilder = null;
+                    panel.searchIndex = SETTINGS_SEARCH_INDEX;
+                    return;
+                }
+                scheduleNext(16);
+            };
+            if (hasIdle) {
+                const id = host.requestIdleCallback(run, { timeout: 2000 });
+                panel.searchIndexIdle = { cancel: () => { if (typeof host.cancelIdleCallback === 'function') host.cancelIdleCallback(id); } };
+            } else {
+                const id = setTimeout(run, delay);
+                if (id && typeof id.unref === 'function') id.unref();
+                panel.searchIndexIdle = { cancel: () => clearTimeout(id) };
+            }
+        };
+        scheduleNext(120);
     }
 
     function cancelSearchIndexPrebuild(panel) {
-        const idle = panel && panel.searchIndexIdle;
+        if (!panel) return;
+        const idle = panel.searchIndexIdle;
         panel.searchIndexIdle = null;
         if (idle) idle.cancel();
     }
 
-    // 搜索索引：打开设置后空闲时预建；预建前就搜索则第一次输入时同步建，缓存在本次打开的设置状态上，关掉设置即丢弃。
+    // 搜索索引：预建完成直接复用 state 缓存；预建途中被搜索触发则只同步补跑剩余页。
     function ensureSearchIndex() {
         const current = state.activeSettings;
         if (!current) return null;
+        const matteUnlocked = isMatteUnlocked(options.global || globalThis);
+        const cache = state.settingsSearchIndexCache;
+        if (cache && cache.matteUnlocked === matteUnlocked) {
+            cancelSearchIndexPrebuild(current);
+            current.searchIndex = cache.index;
+            current.searchIndexBuilder = null;
+            return cache.index;
+        }
+        if (cache && cache.matteUnlocked !== matteUnlocked) {
+            state.settingsSearchIndexCache = null;
+            current.searchIndex = null;
+            current.searchIndexBuilder = null;
+        }
         if (!current.searchIndex) {
             cancelSearchIndexPrebuild(current);
             try {
-                const indexDraft = normalizeUnifiedSettings(current.draft, undefined, { mutableSource: true });
-                current.searchIndex = buildSettingsSearchIndex((page) => renderPageForIndex(current, page, indexDraft));
+                const builder = getSearchIndexBuilder(current);
+                storeSearchIndex(current, builder.finish());
             } catch (error) {
                 try { console.warn('[IGS] 设置搜索索引构建失败：', error); } catch { /* 控制台不可用时忽略 */ }
+                current.searchIndexBuilder = null;
                 current.searchIndex = SETTINGS_SEARCH_INDEX;
             }
         }
@@ -468,7 +539,10 @@ export function createSettingsHost(deps) {
                 const page = resolveSettingsPage({ tab });
                 const remembered = state.activeSettings.asyncState.pageByCategory && state.activeSettings.asyncState.pageByCategory[String(tab).trim()];
                 const keep = isSettingsCategory(tab) && isSettingsPage(remembered) && defaultPageOfCategory(tab) === page;
-                openSettingsPage(state.activeSettings, keep ? remembered : page);
+                const activeModePage = !keep && String(tab).trim() === 'mode'
+                    ? PLAY_MODE_PAGES[currentPlayMode(state.activeSettings.draft && state.activeSettings.draft.readerSettings)] || ''
+                    : '';
+                openSettingsPage(state.activeSettings, keep ? remembered : (activeModePage || page));
                 state.activeSettings.asyncState.wardrobeFocus = '';
                 rememberSettingsPage(state.activeSettings);
                 return rerenderSettings({ draftUnchanged: true });
@@ -631,10 +705,15 @@ export function createSettingsHost(deps) {
             registry.commit({ ...data, threads: data.threads.map((t) => (t.id === thread.id ? next : t)) });
             return { ok: true };
         }
-        // 纵向阅读、线上聊天、论坛体三种模式并列互斥：打开一个，自动关掉另外两个。
-        const readerModePath = /^readerSettings\.(logReader|chatReader|forumReader)\.on$/.exec(path);
+        // 仪表盘「阅读模式」五选一：虚拟 path，互斥写入四个阅读模式的开关（选 GAL模式 时四个全关）。
+        if (path === PLAY_MODE_PATH) {
+            for (const [writePath, writeValue] of planPlayModeWrites(value)) setPath(draft, writePath, writeValue);
+            return editOptions.liveInput ? { ok: true } : rerenderSettings();
+        }
+        // 纵向阅读、线上聊天、论坛体、通讯模式四种模式并列互斥：打开一个，自动关掉其余三个。
+        const readerModePath = /^readerSettings\.(logReader|chatReader|forumReader|commReader)\.on$/.exec(path);
         if (readerModePath && value === true) {
-            for (const name of ['logReader', 'chatReader', 'forumReader']) if (name !== readerModePath[1]) setPath(draft, `readerSettings.${name}.on`, false);
+            for (const name of ['logReader', 'chatReader', 'forumReader', 'commReader']) if (name !== readerModePath[1]) setPath(draft, `readerSettings.${name}.on`, false);
         }
 
         // 对话框高度下拉里的「自适应 / 固定」：写 dialogAutoHeight，不动高度比例；选具体比例时顺手关掉自适应。
@@ -686,7 +765,7 @@ export function createSettingsHost(deps) {
             const support = probeCombatTableSupport(api);
             if (!support.ok) {
                 setPath(draft, path, false);
-                showSettingsNotice(api ? `数据库不支持数值系统所需的表：缺少 ${support.missing.join('、')}` : '未检测到数据库（shujuku），无法开启数值系统');
+                showSettingsNotice(api ? `酒馆数据库插件不支持数值系统所需的表：缺少 ${support.missing.join('、')}` : '未检测到酒馆数据库插件，无法开启数值系统');
                 return { ok: false, reason: support.reason, missing: support.missing };
             }
             // 开启数值系统时同步打开状态栏开关，但不接管控制权，用户后续仍可单独关闭状态栏。
@@ -824,7 +903,7 @@ export function createSettingsHost(deps) {
         const req = await op('relation', 'note-prompt', name, {});
         if (!req || !req.ok) return req || { ok: false };
         const panel = state.activeSettings;
-        const busy = typeof settingsDialogs.busy === 'function' ? settingsDialogs.busy('正在拟写。') : null;
+        const busy = typeof settingsDialogs.busy === 'function' ? settingsDialogs.busy('正在拟写…') : null;
         let text = '';
         try {
             const raw = await options.requestSecondaryText({ system: req.system, user: req.user }, resolveSecondaryLlm(panel && panel.draft && panel.draft.bridge && panel.draft.bridge.autoIllustration));
@@ -845,7 +924,7 @@ export function createSettingsHost(deps) {
         const req = await op('relation', 'hero-prompt', name, {});
         if (!req || !req.ok) return req || { ok: false };
         const panel = state.activeSettings;
-        const busy = typeof settingsDialogs.busy === 'function' ? settingsDialogs.busy('正在估算。') : null;
+        const busy = typeof settingsDialogs.busy === 'function' ? settingsDialogs.busy('正在估算…') : null;
         let text = '';
         try {
             text = secondaryLlmText(await options.requestSecondaryText({ system: req.system, user: req.user }, resolveSecondaryLlm(panel && panel.draft && panel.draft.bridge && panel.draft.bridge.autoIllustration)));
@@ -869,7 +948,7 @@ export function createSettingsHost(deps) {
         if (!panel || !coc) return { ok: false, reason: 'stats-runtime-missing' };
         const as = panel.asyncState;
         const redraw = () => { if (state.activeSettings === panel) rerenderSettings(); };
-        const reasonText = (reason) => ({ ruleset: '数值规则不是CoC第七版。', invalid: '车卡数据不完整，请检查八项属性。', 'request-stale': '聊天已切换或数值存档尚未载入，请回到该聊天后重试。', 'stats-attribute-conflict': '属性正被其他操作修改。', 'no-sheet': '尚未建立调查员档。', 'stats-runtime-missing': '数值系统尚未就绪。', 'no-model': '需要可用的辅助模型（自动插图设置里的写词模型）。', 'stats-inactive': '本聊天的数值系统尚未启用。', busy: '另一项调查员档任务正在进行，结束后再试。' })[reason] || `原因：${reason || '未知'}`;
+        const reasonText = (reason) => ({ ruleset: '数值规则不是 CoC 第七版。', invalid: '车卡数据不完整，请检查八项属性。', 'request-stale': '聊天已切换或数值存档尚未载入，请回到该聊天后重试。', 'stats-attribute-conflict': '属性正被其他操作修改。', 'no-sheet': '尚未建立调查员档。', 'stats-runtime-missing': '数值系统尚未就绪。', 'no-model': '请先在「API配置 › 备用模型」配置好备用模型。', 'stats-inactive': '本聊天的数值系统尚未启用。', busy: '另一项调查员档任务正在进行，结束后再试。' })[reason] || `原因：${reason || '未知'}`;
         const save = async (job) => {
             as.cocSaving = true; as.cocError = ''; as.cocNotice = '';
             redraw();
@@ -1023,7 +1102,7 @@ export function createSettingsHost(deps) {
                 const presetOwner = editing ? '' : name;
                 if (editing) { const got = await op('relation', 'fame-draft', name, {}); draft = got && got.ok ? got.draft : null; }
                 else {
-                    const way = await settingsDialogs.choose('选择开条方式：', [{ value: 'template', label: '模板', note: '按世界观分组，一键填好' }, { value: 'sentence', label: '一句话', note: '由辅助模型补全' }], 'template');
+                    const way = await settingsDialogs.choose('选择创建声望的方式：', [{ value: 'template', label: '模板', note: '按世界观分组，一键填好' }, { value: 'sentence', label: '一句话', note: '由备用模型补全' }], 'template');
                     if (way === 'template') {
                         const group = await settingsDialogs.choose('选择世界观分组：', FAME_TEMPLATE_GROUPS.map((value) => ({ value, label: value })), FAME_TEMPLATE_GROUPS[0], { dropdown: true });
                         const list = FAME_TEMPLATES.filter((t) => t.group === group);
@@ -1032,7 +1111,7 @@ export function createSettingsHost(deps) {
                     } else if (way === 'sentence') {
                         const sentence = await settingsDialogs.prompt(presetOwner ? `用一句话描述「${presetOwner}」的这条声望，如「${presetOwner}在陈塘关百姓中的声望」：` : '用一句话描述这条声望，如「哪吒在陈塘关百姓中的声望」：', '');
                         if (sentence != null && String(sentence).trim()) {
-                            const busy = typeof settingsDialogs.busy === 'function' ? settingsDialogs.busy('正在补全。') : null;
+                            const busy = typeof settingsDialogs.busy === 'function' ? settingsDialogs.busy('正在补全…') : null;
                             let got;
                             try { got = await op('relation', 'fame-fill', '', { sentence: String(sentence).trim() }); } finally { if (busy) busy.close(); }
                             if (got && got.ok) draft = got.draft;
@@ -1049,7 +1128,7 @@ export function createSettingsHost(deps) {
                     else {
                         const values = await settingsDialogs.form(editing ? `修改声望「${name}」` : '确认这条声望的设定，可直接修改', fameFormFields(parsed.bar, { editing, presetOwner, people: context && context.people }), {
                             okLabel: editing ? '保存' : '建立',
-                            advancedLabel: '各档描写与满格归零事项（留空则按上面的设定自动生成）',
+                            advancedLabel: '各档描写与满值/归零触发事项（留空则按上面的设定自动生成）',
                             validate: (v) => fameFormProblem(v, editing ? [] : (context && context.names) || []),
                         });
                         result = values == null ? { ok: true, cancelled: true } : await op('relation', 'fame-add', '', { draft: fameDraftText(fameBarFromForm(values)), replace: editing ? name : '' });
@@ -1119,7 +1198,7 @@ export function createSettingsHost(deps) {
                 else {
                     const draft = panel.asyncState.heroAttributeDraft;
                     const initial = draft?.chatId === attrs.chatId && draft.ownerGeneration === attrs.ownerGeneration ? draft.scores : attrs.base;
-                    const values = await settingsDialogs.numbers(`修改属性（常规单项${MANUAL_BUILD.min}–${MANUAL_BUILD.max}，合计≤${MANUAL_TOTAL}；超限将询问是否开挂）`, ABILITY_KEYS.map((key) => ({ key, label: ABILITY_LABELS[key], value: initial[key], min: 1, max: 9999 })), { okLabel: '保存', total: { max: MANUAL_TOTAL, note: (left, total) => (left < 0 ? `! 超出 ${-left} 点 · 合计 ${total}/${MANUAL_TOTAL}（提交时可选择开挂）` : `剩余 ${left} 点 · 合计 ${total}/${MANUAL_TOTAL}`) } });
+                    const values = await settingsDialogs.numbers(`修改属性（常规单项 ${MANUAL_BUILD.min}–${MANUAL_BUILD.max}，合计 ≤ ${MANUAL_TOTAL}；超限时可选择解除上限）`, ABILITY_KEYS.map((key) => ({ key, label: ABILITY_LABELS[key], value: initial[key], min: 1, max: 9999 })), { okLabel: '保存', total: { max: MANUAL_TOTAL, note: (left, total) => (left < 0 ? `超出 ${-left} 点 · 合计 ${total}/${MANUAL_TOTAL}（提交时可选择解除上限）` : `剩余 ${left} 点 · 合计 ${total}/${MANUAL_TOTAL}`) } });
                     if (state.activeSettings !== panel) return { ok: false, reason: 'request-stale' };
                     if (!values) { delete panel.asyncState.heroAttributeDraft; result = { ok: true, cancelled: true }; }
                     else {
@@ -1130,7 +1209,7 @@ export function createSettingsHost(deps) {
                         const overCap = total > MANUAL_TOTAL || ABILITY_KEYS.some((key) => !(scores[key] >= MANUAL_BUILD.min && scores[key] <= MANUAL_BUILD.max));
                         let uncapped = Boolean(attrs.uncapped);
                         if (overCap && !uncapped) {
-                            const allowCheat = await settingsDialogs.confirm('【！】当前属性已超出常规上限（单项 3–18，总分 ≤ 72）。是否需要开挂并解除属性上限？');
+                            const allowCheat = await settingsDialogs.confirm('当前属性已超出常规上限（单项 3–18，总分 ≤ 72）。是否解除属性上限并继续保存？');
                             if (state.activeSettings !== panel) return { ok: false, reason: 'request-stale' };
                             if (allowCheat) uncapped = true;
                         }
@@ -1163,7 +1242,7 @@ export function createSettingsHost(deps) {
             } else if (kind === 'story-tidy') {
                 const busy = typeof settingsDialogs.busy === 'function' ? settingsDialogs.busy('正在整理剧情技能，需要几十秒。') : null;
                 try { result = await op('skill', 'tidy-suggest', ''); } finally { if (busy) busy.close(); }
-                if (result && result.reason === 'stats-tidy-failed') { await settingsDialogs.alert('整理失败，辅助模型未返回结果，可稍后重试。'); result = { ok: true, cancelled: true }; }
+                if (result && result.reason === 'stats-tidy-failed') { await settingsDialogs.alert('整理失败，备用模型未返回结果，可稍后重试。'); result = { ok: true, cancelled: true }; }
                 else if (result && result.ok) {
                     const items = result.items || [];
                     if (!items.length) { await settingsDialogs.alert('没有需要整理的剧情技能。'); result = { ok: true, cancelled: true }; }
@@ -1188,6 +1267,7 @@ export function createSettingsHost(deps) {
                     delete customAttrs[name];
                     const picks = Object.fromEntries(Object.entries(build.picks).map(([slot, v]) => [slot, v === name ? '' : v]));
                     setPath(draft, STATS_BUILD_PATH, { ...build, custom: build.custom.filter((x) => x !== name), customAttrs, picks });
+                    touchDraft();
                     persistSettingsDraft();
                 }
             } else if (kind === 'sheet-edit') {
@@ -1240,6 +1320,9 @@ export function createSettingsHost(deps) {
                         || tiers.some((key) => values.table[key] !== cur.table[key]))
                         ? await op('relation', 'money-config', '', { ...values, base: model.base }) : { ok: true, cancelled: true };
                 }
+            } else if (kind === 'money-config-manual') {
+                const values = await settingsDialogs.currency({ name: '', table: { 少量: 10, 普通: 100, 昂贵: 1000, 巨额: 10000 }, rate: 1, initial: 1000 }, { withInitial: true });
+                result = values ? await op('relation', 'money-config-manual', '', values) : { ok: true, cancelled: true };
             } else if (kind === 'expenses-toggle') {
                 const open = state.activeSettings.asyncState.advancedOpen || {};
                 state.activeSettings.asyncState.advancedOpen = { ...open, 'stats-expenses': !open['stats-expenses'] };
@@ -1296,11 +1379,11 @@ export function createSettingsHost(deps) {
         } catch (error) {
             result = { ok: false, reason: 'stats-op-threw', thrown: error };
         }
-        if (['currency-retry', 'money-config'].includes(kind) && result?.ok === false) {
+        if (['currency-retry', 'money-config', 'money-config-manual'].includes(kind) && result?.ok === false) {
             if (state.activeSettings === panel && result.reason !== 'request-stale' && typeof settingsDialogs.alert === 'function')
                 await settingsDialogs.alert(describeCurrencyFailure(result));
         } else if (result && result.ok === false && result.reason && !result.cancelled && typeof settingsDialogs.alert === 'function') {
-            const text = { 'stats-no-model': '没有可用的辅助模型，请先在自动插图设置里接好写词模型。', 'stats-generating': '正在生成回复，结束后再试。', 'stats-sheet-busy': '正在生成其他角色的数值，结束后再试。', 'stats-generation-save-pending': '上次数值结果尚未确认保存，请先在提示条里恢复。', 'stats-sheet-edit-invalid': '格式不对，请写成「项目 档位」。', 'stats-relation-invalid': '关系数值须为-100到100的整数。', 'stats-relation-missing': '该角色还没有结算记录，下一楼回复后再改。', 'stats-note-no-text': '还没有可参考的剧情正文。', 'stats-estimate-failed': '估算失败，辅助模型未返回结果，可稍后重试。', 'stats-note-failed': '拟写失败，辅助模型未返回结果，可稍后重试。', 'stats-table-none': '数据库表格里没有可导入的新角色。', 'stats-import-no-floor': '本聊天启用数值后还没有结算过回复，下一楼回复后再导入。', 'stats-inactive': '本聊天未启用数值系统。', 'stats-no-ledger': '本聊天还没有数值存档。', 'stats-start-none': '没有需要补填的角色：已登记角色的关系数值都已定过。', 'stats-start-failed': `补填失败${result.detail ? `：${result.detail}` : '，辅助模型的回复无法解析'}。可稍后重试。`, 'stats-chat-changed': '计算期间切换了聊天，未写入。','stats-hero-skill-invalid': '技能值须为1到99的整数。', 'stats-hero-edit-invalid': '格式不对，请写成「技能 档位」或「技能 数值」。', 'stats-hero-edit-attribute': '六维属性不能在这里修改。', 'stats-hero-tier-over-cap': '熟练度不能高于当前成长档位。', 'stats-hero-edit-unknown': '没有这项技能，请在擅长技能八格里选择。', 'stats-build-skill-invalid': '技能名须为1到8个字，不含数字和符号。', 'stats-hero-skills-coc-only': '主角技能分配仅适用于CoC规则。', 'stats-hero-skills-busy': '另一个聊天的分配尚未完成。', 'stats-hero-skills-invalid': '分配失败，回复无法解析。', 'stats-hero-skills-empty': '分配失败，回复中没有有效档位。', 'stats-build-pick-duplicate': '同一项技能只能选一次。', 'stats-build-strong-missing': '擅长技能须选满3项。', 'stats-build-over-total': `六维合计不能超过${MANUAL_TOTAL}。`, 'stats-build-score-range': `每项须在${MANUAL_BUILD.min}到${MANUAL_BUILD.max}之间。`, 'combat-attribute-table-missing': '战斗属性表尚未建立，暂时无法修改属性。', 'combat-init-write-failed': '属性写入失败，请稍后重试。', 'stats-fame-name': '条名须为1到8个字，不含数字和符号。', 'stats-fame-dup': '已有同名的声望。', 'stats-fame-max': '声望最多开十条。', 'stats-fame-draft': '声望设定不完整，请检查条名、谁在看、类与两端叫法。', 'stats-fame-missing': '该声望已不存在。', 'stats-fame-fill-bad': '辅助模型返回的内容无法使用，未建立声望，可稍后重试。', 'stats-fame-fill-failed': '补全失败，辅助模型未返回结果，可稍后重试。', 'stats-fame-sentence': '请先写一句话。', 'stats-fame-kind': '请选择声望的性质。', 'stats-trait-full': '特质已满格，请先摘下一项。', 'stats-trait-refused': '该特质当前无法挂上。', 'stats-trait-initial-failed': '评定失败，辅助模型未返回结果，可稍后重试。', 'stats-trait-busy': '正在复核特质，稍后再试。', 'stats-rename-invalid': '名字须为1到20个字，不含竖线、方括号和冒号。', 'stats-rename-hero': '不能改成主角的名字。' }[result.reason];
+            const text = { 'stats-no-model': '没有可用的备用模型，请先在「API配置 › 备用模型」配置好备用模型。', 'stats-generating': '正在生成回复，结束后再试。', 'stats-sheet-busy': '正在生成其他角色的数值，结束后再试。', 'stats-generation-save-pending': '上次数值结果尚未确认保存，请先在提示条里恢复。', 'stats-sheet-edit-invalid': '格式不对，请写成「项目 档位」。', 'stats-relation-invalid': '关系数值须为 -100 到 100 的整数。', 'stats-relation-missing': '该角色还没有结算记录，下一楼回复后再改。', 'stats-note-no-text': '还没有可参考的剧情正文。', 'stats-estimate-failed': '估算失败，备用模型未返回结果，可稍后重试。', 'stats-note-failed': '拟写失败，备用模型未返回结果，可稍后重试。', 'stats-table-none': '数据库表格里没有可导入的新角色。', 'stats-import-no-floor': '本聊天启用数值后还没有结算过回复，下一楼回复后再导入。', 'stats-inactive': '本聊天未启用数值系统。', 'stats-no-ledger': '本聊天还没有数值存档。', 'stats-start-none': '没有需要补填的角色：已登记角色的关系数值都已定过。', 'stats-start-failed': `补填失败${result.detail ? `：${result.detail}` : '，备用模型的回复无法解析'}。可稍后重试。`, 'stats-chat-changed': '计算期间切换了聊天，未写入。', 'stats-hero-skill-invalid': '技能值须为 1 到 99 的整数。', 'stats-hero-edit-invalid': '格式不对，请写成「技能 档位」或「技能 数值」。', 'stats-hero-edit-attribute': '六维属性不能在这里修改。', 'stats-hero-tier-over-cap': '熟练度不能高于当前成长档位。', 'stats-hero-edit-unknown': '没有这项技能，请在擅长技能八格里选择。', 'stats-build-skill-invalid': '技能名须为 1 到 8 个字，不含数字和符号。', 'stats-hero-skills-coc-only': '主角技能分配仅适用于 CoC 规则。', 'stats-hero-skills-busy': '另一个聊天的分配尚未完成。', 'stats-hero-skills-invalid': '分配失败，回复无法解析。', 'stats-hero-skills-empty': '分配失败，回复中没有有效档位。', 'stats-build-pick-duplicate': '同一项技能只能选一次。', 'stats-build-strong-missing': '擅长技能须选满 3 项。', 'stats-build-over-total': `六维合计不能超过 ${MANUAL_TOTAL}。`, 'stats-build-score-range': `每项须在 ${MANUAL_BUILD.min} 到 ${MANUAL_BUILD.max} 之间。`, 'combat-attribute-table-missing': '战斗属性表尚未建立，暂时无法修改属性。', 'combat-init-write-failed': '属性写入失败，请稍后重试。', 'stats-fame-name': '声望名称须为 1 到 8 个字，不含数字和符号。', 'stats-fame-dup': '已有同名的声望。', 'stats-fame-max': '声望最多创建 10 条。', 'stats-fame-draft': '声望设定不完整，请检查声望名称、评价群体、声望类型与最低/最高档称呼。', 'stats-fame-missing': '该声望已不存在。', 'stats-fame-fill-bad': '备用模型返回的内容无法使用，未建立声望，可稍后重试。', 'stats-fame-fill-failed': '补全失败，备用模型未返回结果，可稍后重试。', 'stats-fame-sentence': '请先写一句话。', 'stats-fame-kind': '请选择声望的性质。', 'stats-trait-full': '特质已满，请先移除一项。', 'stats-trait-refused': '该特质当前无法添加。', 'stats-trait-initial-failed': '评定失败，备用模型未返回结果，可稍后重试。', 'stats-trait-busy': '正在复核特质，稍后再试。', 'stats-rename-invalid': '名字须为 1 到 20 个字，不含竖线、方括号和冒号。', 'stats-rename-hero': '不能改成主角的名字。' }[result.reason];
             if (text) await settingsDialogs.alert(text);
         }
         if (state.activeSettings) rerenderSettings();
@@ -1341,7 +1424,7 @@ export function createSettingsHost(deps) {
         const live = readWindowViewport(options.global || globalThis);
         const size = resolutionNearCap(live.width, live.height);
         if (!size) {
-            showSettingsNotice('没有量到当前宽高');
+            showSettingsNotice('未能获取当前画面尺寸');
             return { ok: false, reason: 'viewport-unavailable' };
         }
         const { width, height } = size;
@@ -1349,7 +1432,7 @@ export function createSettingsHost(deps) {
         setPath(draft, 'bridge.autoIllustration.assets.anchoredHeight', normalizeSettingsValue('bridge.autoIllustration.assets.anchoredHeight', height));
         rerenderSettings();
         persistImmediateField('bridge.autoIllustration.assets.anchoredWidth');
-        showSettingsNotice(`已锚定出图 ${width}×${height}`);
+        showSettingsNotice(`已按当前画面比例锁定：${width}×${height}`);
         return { ok: true, width, height };
     }
 
@@ -1424,7 +1507,7 @@ export function createSettingsHost(deps) {
             return (async () => {
                 const api = (options.global || globalThis).AutoCardUpdaterAPI || null;
                 if (!api || typeof api.importTemplateFromData !== 'function') {
-                    showSettingsNotice('未检测到数据库（shujuku）的模板导入接口，请改用下载后手动导入');
+                    showSettingsNotice('未检测到酒馆数据库插件的模板导入接口，请改用下载后手动导入');
                     return { ok: false, reason: 'missing-api' };
                 }
                 const client = createShujukuClient(api);
@@ -1453,10 +1536,10 @@ export function createSettingsHost(deps) {
                 const global = options.global || globalThis;
                 const api = global.AutoCardUpdaterAPI || null;
                 if (!api || typeof api.importTemplateFromData !== 'function') {
-                    showSettingsNotice('未检测到数据库（shujuku）的模板导入接口，无法迁移');
+                    showSettingsNotice('未检测到酒馆数据库插件的模板导入接口，无法更新');
                     return { ok: false, reason: 'missing-api' };
                 }
-                if (!await settingsDialogs.confirm('把本聊天迁移到新表结构？迁移前会备份旧表；秘密与属性格搬到新位置，随身财物不搬。', { okLabel: '迁移' })) return { ok: true, cancelled: true };
+                if (!await settingsDialogs.confirm('更新本聊天的数据表格式？更新前会自动备份旧表；秘密与属性栏会迁移到新位置，随身财物不会移动。', { okLabel: '更新' })) return { ok: true, cancelled: true };
                 const fetched = await fetchStatsTemplate();
                 if (!fetched.ok) {
                     showSettingsNotice('适配版表格模板读取失败，请稍后重试');
@@ -1472,7 +1555,7 @@ export function createSettingsHost(deps) {
                     return { ok: true };
                 };
                 const result = await migrateTables(createShujukuClient(api), fetched.data, { backup });
-                if (result.skipped) showSettingsNotice('本聊天已是新表结构或没有角色数值表，无需迁移');
+                if (result.skipped) showSettingsNotice('本聊天已是最新数据表格式或没有角色数值表，无需更新');
                 else if (result.ok) {
                     showSettingsNotice(`迁移完成：补写 ${result.wrote} 格，新增 ${result.inserted} 行`);
                     if (result.warnings.some((w) => w.code === 'migrate-belongings-not-moved') && typeof settingsDialogs.alert === 'function') await settingsDialogs.alert('主角信息表原有的「随身财物」未迁移：钱请在角色数值表的金钱里填，物品请在物品表里补记。旧内容已在备份里。');
@@ -1865,11 +1948,24 @@ export function createSettingsHost(deps) {
                 // 暗号：切换抠图设置的显示，重建搜索索引并重绘当前页。
                 const unlocked = tryToggleMatteUnlock(target.value, searchGlobal);
                 if (unlocked !== null) {
-                    if (state.activeSettings) state.activeSettings.searchIndex = null;
+                    state.settingsSearchIndexCache = null;
+                    if (state.activeSettings) {
+                        cancelSearchIndexPrebuild(state.activeSettings);
+                        state.activeSettings.searchIndex = null;
+                        state.activeSettings.searchIndexBuilder = null;
+                        scheduleSearchIndexPrebuild(state.activeSettings);
+                    }
                     target.value = '';
                     rerenderSettings({ draftUnchanged: true });
                     const freshList = root.querySelector('[data-settings-search-results]');
                     if (freshList) freshList.innerHTML = `<div class="igs-settings-search-empty">${unlocked ? '已开启抠图设置。' : '已隐藏抠图设置。'}</div>`;
+                    return;
+                }
+                const popupOn = tryTogglePopupBridge(target.value, searchGlobal);
+                if (popupOn !== null) {
+                    target.value = '';
+                    const freshList = root.querySelector('[data-settings-search-results]');
+                    if (freshList) freshList.innerHTML = `<div class="igs-settings-search-empty">${popupOn ? '已开启弹窗外放与数值状态栏。' : '已关闭弹窗外放与数值状态栏。'}</div>`;
                     return;
                 }
                 if (isMatteQueryBlocked(target.value, searchGlobal)) {
@@ -1934,6 +2030,7 @@ export function createSettingsHost(deps) {
                 const avatars = assets.statusAvatars || (assets.statusAvatars = {});
                 if (Object.hasOwn(avatars, statusAvatarChar) || !['__proto__', 'constructor', 'prototype'].includes(statusAvatarChar)) {
                     avatars[statusAvatarChar] = target.value;
+                    touchDraft();
                     state.activeSettings.snapshot.draft = state.activeSettings.draft;
                 }
                 return;
@@ -1948,6 +2045,7 @@ export function createSettingsHost(deps) {
                 const entry = wardrobe[wardrobeName] && typeof wardrobe[wardrobeName] === 'object' && !Array.isArray(wardrobe[wardrobeName])
                     ? wardrobe[wardrobeName] : (wardrobe[wardrobeName] = { prompt: '' });
                 entry.prompt = target.value;
+                touchDraft();
                 state.activeSettings.snapshot.draft = state.activeSettings.draft;
                 return;
             }
@@ -1962,6 +2060,7 @@ export function createSettingsHost(deps) {
                     ? assets.characterDna : (assets.characterDna = {});
                 const entry = Object.hasOwn(dnaMap, dnaChar) && dnaMap[dnaChar] && typeof dnaMap[dnaChar] === 'object' ? dnaMap[dnaChar] : (dnaMap[dnaChar] = {});
                 dnaMap[dnaChar] = editCharacterDnaField(entry, dnaField, target.value);
+                touchDraft();
                 state.activeSettings.snapshot.draft = state.activeSettings.draft;
                 return;
             }
@@ -2300,9 +2399,10 @@ export function createSettingsHost(deps) {
         root.addEventListener('pointerdown', pointerDown, true);
         root.addEventListener('pointerup', pointerUp, true);
         root.addEventListener('pointercancel', pointerUp, true);
-        // 草稿修订号：用户操作（输入、改选、点按钮等）都可能原地改草稿，捕获阶段先递增；纯导航点击（换分类、换页、跳转）不碰草稿，放过。
-        const DRAFT_EVENTS = ['input', 'change', 'keydown', 'paste', 'cut', 'drop', 'compositionend', 'focusout', 'click', 'dblclick', 'contextmenu', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'dragend', 'touchend'];
-        const PURE_NAV = '[data-cat],[data-page],[data-tab],[data-image-subtab],[data-reader-subtab],[data-scene-subtab],[data-setting-go],[data-recent-path],[data-nav-toggle]';
+        // 草稿修订号：只在实际编辑类事件时递增，避免点击空白、搜索框或展开折叠破坏整理缓存；
+        // 通过 controller 触发的写操作已各自调用 touchDraft()。
+        const DRAFT_EVENTS = ['input', 'change', 'paste', 'cut', 'drop', 'compositionend'];
+        const PURE_NAV = '[data-cat],[data-page],[data-tab],[data-image-subtab],[data-reader-subtab],[data-scene-subtab],[data-setting-go],[data-recent-path],[data-nav-toggle],[data-settings-search],summary';
         for (const type of DRAFT_EVENTS) {
             root.addEventListener(type, (event) => {
                 const el = event.target;
@@ -2474,7 +2574,15 @@ export function createSettingsHost(deps) {
     return {
         settingsInteracting, openSettings, syncSettingsStagePause, rerenderSettings, closeSettings,
         persistSettingsDraft, reportSettingsFailure, renderImageJobLogList, renderLlmCallLogList,
-        withCharacterDnaDraftSync: target => withCharacterDnaDraftSync(target, () => state.activeSettings),
+        withCharacterDnaDraftSync: target => {
+            const wrapped = withCharacterDnaDraftSync(target, () => state.activeSettings);
+            if (!wrapped) return wrapped;
+            return {
+                ...wrapped,
+                save(dna) { const result = wrapped.save(dna); if (result?.ok === true) touchDraft(); return result; },
+                saveOutfit(clothing) { const result = wrapped.saveOutfit(clothing); if (result?.ok === true && result.created) touchDraft(); return result; },
+            };
+        },
     };
 }
 

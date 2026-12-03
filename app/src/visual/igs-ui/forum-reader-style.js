@@ -1,5 +1,7 @@
 const R = '#igs-forum-reader';
 const ON = '#igs-overlay[data-igs-forum-reader="on"]';
+// 资料、地图、卡组、战斗等盖住舞台的面板自己是透明底，纸面不让开就把它们的内容压在奶油色上。
+const PANEL_OPEN = '#igs-overlay:is(.igs-record-screen-open,.igs-turn-index-open)';
 
 // 论坛体（匿名版）：浅色实底纸面，无头像；颜色全是实色。
 // 立绘隐藏、对话框收起、输入框换皮复用纵向的 data-igs-log-reader 规则（见 log-reader-style.js）。
@@ -10,6 +12,7 @@ ${ON} ${R}{display:block;position:absolute;inset:0;z-index:1;pointer-events:none
 ${R}[data-hidden]{opacity:0;}
 ${R}[data-hidden] .igs-fm-scroll{pointer-events:none;}
 ${ON}.igs-options-visible ${R}{opacity:0;}
+${PANEL_OPEN} ${R}{visibility:hidden;}
 ${ON}.igs-options-visible ${R} .igs-fm-scroll{pointer-events:none;}
 ${ON}[data-igs-paused~="forum-reader"] :is(#igs-bg-blur,.igs-grade-layer){display:none!important;}
 ${ON}{--igs-fm-bar-h:76px;--igs-fm-bar-mid:calc(var(--igs-fm-bar-h) - 37px);--igs-fm-bar-low:calc(var(--igs-fm-bar-h) - 17.5px);}
@@ -24,10 +27,10 @@ ${R} .igs-fm-list{display:flex;flex-direction:column;padding:0 0 6px;}
 ${R} .igs-fm-thread{padding:10px var(--igs-fm-edge,12px) 0;background:var(--igs-fm-card,#ffffee);opacity:0;transition:opacity .3s;}
 ${R} .igs-fm-thread.is-in{opacity:1;}
 ${R} .igs-fm-thread h1{margin:0;font-size:15px;line-height:1.5;color:var(--igs-fm-title,#cc1105);}
-${R} .igs-fm-post{padding:6px var(--igs-fm-edge,12px) 8px;background:var(--igs-fm-card,#ffffee);font-family:var(--igs-fm-font,"Microsoft YaHei",sans-serif);opacity:0;transition:opacity .3s;}
+${R} .igs-fm-post{padding:6px var(--igs-fm-edge,12px) 8px;background:var(--igs-fm-card,#ffffee);font-family:var(--igs-fm-font,"Microsoft YaHei",sans-serif);opacity:0;transition:opacity .3s;contain:layout style;}
 ${R} .igs-fm-post.is-in,${R} .igs-fm-reply.is-in{opacity:1;}
 ${R} .igs-fm-thread+.igs-fm-post{padding-top:4px;}
-${R} .igs-fm-reply{margin:6px calc(var(--igs-fm-edge,12px) - 2px) 0;padding:7px 10px 8px;background:var(--igs-fm-pg,#f0e0d6);border:1px solid var(--igs-fm-line,#d9bfb7);border-left:none;border-top:none;font-family:var(--igs-fm-font,"Microsoft YaHei",sans-serif);opacity:0;transition:opacity .3s;}
+${R} .igs-fm-reply{margin:6px calc(var(--igs-fm-edge,12px) - 2px) 0;padding:7px 10px 8px;background:var(--igs-fm-pg,#f0e0d6);border:1px solid var(--igs-fm-line,#d9bfb7);border-left:none;border-top:none;font-family:var(--igs-fm-font,"Microsoft YaHei",sans-serif);opacity:0;transition:opacity .3s;contain:layout style;}
 ${R} .igs-fm-post:not([data-post="0"]){background:var(--igs-fm-card2,#ead6ca);}
 ${R} .igs-fm-post+.igs-fm-post{margin-top:6px;}
 ${R} .igs-fm-meta{display:flex;align-items:center;gap:6px;margin-bottom:6px;font-size:11.5px;line-height:1.5;color:var(--igs-fm-sub,#707070);}
@@ -42,7 +45,7 @@ ${R} .igs-fm-line{margin:0 0 var(--igs-fm-gap,5px);}
 ${R} .igs-fm-line.igs-fm-fade{animation:igs-fm-in .32s ease-out both;}
 @keyframes igs-fm-in{0%{opacity:0;}100%{opacity:1;}}
 ${R} .igs-fm-fl{opacity:0;animation:igs-fm-fl .26s ease-out forwards;}
-@keyframes igs-fm-fl{0%{opacity:0;filter:blur(2px);}100%{opacity:1;filter:none;}}
+@keyframes igs-fm-fl{0%{opacity:0;}100%{opacity:1;}}
 ${R} .igs-fm-line:last-child{margin-bottom:0;}
 ${R} .igs-fm-line.is-thought{color:var(--igs-fm-sub,#707070);}
 ${R} .igs-fm-who{font-weight:700;margin-right:.1em;}
@@ -53,6 +56,11 @@ ${R}[data-say-ink="name"] .igs-fm-line.is-say{color:var(--igs-fm-sub,#707070);}
 ${R}[data-indent] .igs-fm-line.is-narr{text-indent:2em;}
 ${R} .igs-fm-line.is-say+.igs-fm-line:not(.is-say),${R} .igs-fm-line:not(.is-say)+.igs-fm-line.is-say{margin-top:calc(var(--igs-fm-gap,5px) * 2 + 4px);}
 ${R} .igs-fm-body>.igs-fm-line.is-say:first-child{margin-top:14px;}
+${R} .igs-fm-line ruby.igs-bi,${R} .igs-fm-line ruby.igs-bi>rt{display:inline;font-size:inherit;line-height:inherit;letter-spacing:inherit;font-style:inherit;opacity:1;}
+${R} .igs-fm-line ruby.igs-bi>rt{margin-left:.5em;}
+${R} .igs-fm-line .igs-bi-stack,${R} .igs-fm-line .igs-bi-note{display:inline;font-size:inherit;line-height:inherit;letter-spacing:inherit;font-style:inherit;opacity:1;}
+${R} .igs-fm-line .igs-bi-note::after{content:' ';}
+${R} .igs-fm-line .igs-bi-loose{margin-left:.3em;}
 ${R} .igs-fm-line.is-say.is-cont{margin-top:calc(-1 * var(--igs-fm-gap,5px));padding-top:5px;}
 ${R} .igs-fm-line.is-say .igs-fm-who{color:var(--igs-fm-sub,#707070);font-weight:700;margin:0;}
 ${R} .igs-fm-ref{color:var(--igs-fm-ref,#dd0000);text-decoration:underline;}
