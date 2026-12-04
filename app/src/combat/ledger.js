@@ -98,7 +98,7 @@ const isObject = (value) => !!value && typeof value === 'object';
 const TYPE_ORDER = Object.freeze({
     exp: 0, class: 1, learn: 2, upgrade: 3, loot: 4, reward: 5, deck: 6, equip: 7, unequip: 8, item: 9, consume: 10, lose: 10.5,
     offer: 11, sell: 12, rebuild: 13, respec: 14, ascend: 15, trait: 16, 'trait-pick': 17, 'trait-slot': 18, 'relic-inscribe': 18.05,
-    'card-draw': 18.1, 'card-flip': 18.15, 'card-pick': 18.2, 'battle-growth': 18.5, 'battle-points': 18.55, inscribe: 18.6, 'card-upgrade': 18.65, 'card-lost': 18.68, 'card-implant': 18.69, purge: 18.7, wound: 19, hurt: 19,
+    'card-draw': 18.1, 'card-flip': 18.15, 'card-pick': 18.2, 'battle-growth': 18.5, 'battle-points': 18.55, inscribe: 18.6, 'card-upgrade': 18.65, 'card-lost': 18.68, 'card-implant': 18.69, purge: 18.7, forget: 18.72, wound: 19, hurt: 19,
     'daily-deck': 19.1, 'daily-win': 19.2, 'daily-loot': 19.3, 'daily-purge': 19.4, 'daily-upgrade': 19.5, heal: 19.6,
 });
 // 面板操作（卖出、改建、转职等）挂的标签，同一楼内排在所有正文记录之后。
@@ -257,12 +257,113 @@ export function characterKeyFor(index, name, userName = '') {
     return resolveCharacterId(index, name, userName) ?? nameKey(canonicalName(name, userName));
 }
 
-// 某条正文标签可能对应的全部记录 ID（含被取代的旧技能角色 ID 与名字哈希），用于判断是否已写过。
+// 某条正文标签可能对应的全部记录 ID（含被取代的旧技能角色 ID、名字哈希与主角切换人设名后的历史键），用于判断是否已写过。
 function candidateEntryIds(index, kind, name, userName, anchor) {
     const primary = characterKeyFor(index, name, userName);
     const keys = new Set([primary, nameKey(canonicalName(name, userName))]);
     for (const [oldId, keptId] of index.superseded || []) if (keptId === primary) keys.add(oldId);
+    if (index.heroKeys?.size && ((index.heroId && primary === index.heroId) || index.heroKeys.has(primary))) {
+        for (const heroKey of index.heroKeys) keys.add(heroKey);
+    }
     return [...keys].map((key) => ledgerEntryId(kind, key, anchor));
+}
+
+// 聊天历史中出现过的所有用户楼人设名（去重、排除泛指别名）。
+function historicalUserNames(chat) {
+    const names = [];
+    const seen = new Set();
+    for (const floor of Array.isArray(chat) ? chat : []) {
+        if (!isObject(floor) || floor.is_user !== true) continue;
+        const name = String(floor.name || '').trim();
+        if (!name || seen.has(name) || PROTAGONIST_ALIASES.includes(name)) continue;
+        seen.add(name);
+        names.push(name);
+    }
+    return names;
+}
+
+// 属性表里已有 hero-base 记录的角色键（按创建时间升序去重）。hero-base 只属于主角，NPC 用 npc-base。
+function heroBaseKeys(attributes) {
+    const keys = [];
+    const seen = new Set();
+    const bases = (Array.isArray(attributes) ? attributes : [])
+        .filter((row) => row?.type === 'hero-base' && typeof row.character === 'string' && row.character)
+        .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    for (const row of bases) {
+        if (seen.has(row.character)) continue;
+        seen.add(row.character);
+        keys.push(row.character);
+    }
+    return keys;
+}
+
+// 兼容中途切换人设名（ctx.name1 变更）：
+// 当当前用户名在档案里找不到直接匹配时，按已有 hero-base 或聊天历史用户楼人设名识别原主角卡组档案，
+// 并把当前用户名、历史人设名与 hero-base 键统一绑定到同一主角身份，避免分裂出第二个主角或重复待整理项。
+function bindProtagonistAliases(index, userName, { chat, attributes } = {}) {
+    const current = String(userName || '').trim();
+    const pastNames = historicalUserNames(chat);
+    const baseKeys = heroBaseKeys(attributes);
+    let heroId = current ? resolveCharacterId(index, current, current) : null;
+    if (!heroId) {
+        for (const key of baseKeys) {
+            const id = canonicalCharacterId(index, key);
+            if (id && index.characters.get(id)?.kind === 'deck-character') {
+                heroId = id;
+                break;
+            }
+        }
+    }
+    if (!heroId) {
+        for (let at = pastNames.length - 1; at >= 0; at -= 1) {
+            const id = index.byName.get(pastNames[at]);
+            if (id && index.characters.get(id)?.kind === 'deck-character') {
+                heroId = id;
+                break;
+            }
+        }
+    }
+    const heroKeys = new Set();
+    const heroAttrAliases = new Set();
+    const bindAliasName = (name) => {
+        if (!name) return;
+        const holder = index.byName.get(name);
+        if (holder && holder !== heroId) return;
+        const key = nameKey(name);
+        const keyHolder = index.byNameKey.get(key);
+        if (keyHolder && keyHolder !== heroId) return;
+        heroKeys.add(key);
+        if (heroId) {
+            if (!index.byName.has(name)) index.byName.set(name, heroId);
+            if (!index.byNameKey.has(key)) index.byNameKey.set(key, heroId);
+        } else {
+            heroAttrAliases.add(key);
+        }
+    };
+    if (heroId) {
+        heroKeys.add(heroId);
+        const heroProfile = index.characters.get(heroId);
+        if (heroProfile) {
+            for (const name of [heroProfile.name, ...(heroProfile.aliases || [])]) heroKeys.add(nameKey(name));
+        }
+    }
+    bindAliasName(current);
+    for (const pastName of pastNames) bindAliasName(pastName);
+    for (const baseKey of baseKeys) {
+        const holder = canonicalCharacterId(index, baseKey);
+        if (holder && holder !== heroId) continue;
+        heroKeys.add(baseKey);
+        if (heroId) {
+            if (!index.byNameKey.has(baseKey)) index.byNameKey.set(baseKey, heroId);
+        } else {
+            heroAttrAliases.add(baseKey);
+        }
+    }
+    index.heroId = heroId;
+    index.heroKeys = heroKeys;
+    index.heroAttrKey = heroId || (current ? nameKey(current) : (baseKeys[0] || null));
+    index.heroAttrAliases = heroAttrAliases;
+    return heroId;
 }
 
 // ---------------------------------------------------------------------------
@@ -308,7 +409,8 @@ function inactiveReason(entry, scanFloor) {
     if (floor.swipeId !== anchor.swipeId) return 'swipe-changed';
     const challengeReward = entry.type === 'learn' && anchor.tagHash === CHALLENGE_REWARD_TAG_HASH;
     const levelUpgrade = entry.type === 'card-upgrade' && entry.payload.level !== undefined;
-    const needsTag = !(FLOOR_ONLY_TYPES.has(entry.type) || challengeReward || levelUpgrade
+    const panelForget = entry.type === 'forget' && entry.payload.source === 'panel' && anchor.tagHash === PANEL_TAG_HASH;
+    const needsTag = !(FLOOR_ONLY_TYPES.has(entry.type) || challengeReward || levelUpgrade || panelForget
         || ((entry.type === 'equip' || entry.type === 'unequip') && anchor.tagHash === GEAR_TAG_HASH)
         || (entry.type === 'equip' && anchor.tagHash === INIT_GEAR_TAG_HASH)
         || (entry.type === 'heal' && (anchor.tagHash === USE_TAG_HASH || anchor.tagHash === NATURAL_HEAL_TAG_HASH)));
@@ -1162,6 +1264,33 @@ const handlers = Object.freeze({
         state.purgedAt.add(payload.battle);
         return null;
     },
+    // 剧情遗忘/删卡（[igs-combat:forget|角色|牌名|原因]）或面板放弃剧情习得牌（source: 'panel'）：
+    // 卡组角色从长期卡组移除对应副本（不可少于 deckMin、不可删专属牌；面板免费放弃仅限剧情习得副本 source 为 learn|*）；
+    // 技能角色移除对应技能（至少保留 1 个技能）。
+    forget(state, payload, { heroId } = {}) {
+        if (state.kind === 'skill-character') {
+            if (!payload.skillId) return 'combat-forget-kind-mismatch';
+            const at = state.skills.findIndex((skill) => skill.id === payload.skillId);
+            if (at < 0) return 'combat-forget-skill-missing';
+            if (state.skills.length <= 1) return 'combat-forget-skill-min';
+            state.skills.splice(at, 1);
+            return null;
+        }
+        if (state.kind !== 'deck-character') return 'combat-forget-kind-mismatch';
+        if (!payload.copyId || !payload.cardId) return 'combat-forget-kind-mismatch';
+        if (payload.source === 'panel' && heroId && state.id !== heroId) return 'combat-points-not-protagonist';
+        const at = state.deckCopies.indexOf(payload.copyId);
+        const copy = state.copies.get(payload.copyId);
+        if (at < 0 || !copy || copy.cardId !== payload.cardId) return 'combat-forget-copy-missing';
+        if (state.catalog.get(copy.cardId)?.rarity === 'signature') return 'combat-forget-signature';
+        if (payload.source === 'panel' && !(typeof payload.copyId === 'string' && payload.copyId.startsWith('learn|') && !payload.copyId.includes(`|${CHALLENGE_REWARD_TAG_HASH}|`))) return 'combat-forget-not-learned';
+        if (state.deck.length <= COMBAT_RULES.deckMin) return 'combat-forget-deck-min';
+        state.copies.delete(payload.copyId);
+        state.deck.splice(at, 1);
+        state.deckCopies.splice(at, 1);
+        syncOwned(state);
+        return null;
+    },
     // 敌人模板 M7 偷牌：按副本 ID 从长期卡组移除被带走的那一张（连同成长、升级、刻印）；
     // 副本已不在卡组、牌名不符或移除后会少于 deckMin 张时拒收（战斗侧已按 deckMin 限制偷取）。
     'card-lost'(state, payload) {
@@ -1526,7 +1655,8 @@ function copyRows(state) {
         const damage = Math.max(0, Math.min(copy.growth.damage, BATTLE_GROWTH_MAX - shared.damage));
         const block = Math.max(0, Math.min(copy.growth.block, BATTLE_GROWTH_MAX - shared.block));
         rows.set(copyId, { cardId: copy.cardId, copyId, upgraded, ...(damage || block ? { bonus: { damage, block } } : {}), ...(copy.inscription ? { inscription: copy.inscription } : {}),
-            ...(copy.localGrowth ? { localGrowth: true } : {}) });
+            ...(copy.localGrowth ? { localGrowth: true } : {}),
+            ...(copyId.startsWith('learn|') && !copyId.includes(`|${CHALLENGE_REWARD_TAG_HASH}|`) ? { storyLearned: true } : {}) });
     }
     return rows;
 }
@@ -1659,6 +1789,10 @@ export function abilitiesForName(state, name, userName = '', { heroPrefs = null 
     for (const character of state.characters.values()) {
         if (character.name === resolved || (character.profile?.aliases || []).includes(resolved)) return character.attributes || null;
     }
+    if (state.attributes?.heroId && isProtagonistName(resolved, userName)) {
+        const hero = state.characters.get(state.attributes.heroId);
+        if (hero) return hero.attributes || null;
+    }
     return attributeViewFor(state, resolved, userName && resolved === userName ? { protagonist: true, prefs: heroPrefs, archetype: HERO_BASE_ARCHETYPE } : {});
 }
 
@@ -1668,6 +1802,10 @@ export function vitalsForName(state, name, userName = '', { heroPrefs = null } =
     if (!resolved) return null;
     for (const character of state.characters.values()) {
         if (character.name === resolved || (character.profile?.aliases || []).includes(resolved)) return vitalsOf(characterCombatStats(character).hp, character.wound);
+    }
+    if (state.attributes?.heroId && isProtagonistName(resolved, userName)) {
+        const hero = state.characters.get(state.attributes.heroId);
+        if (hero) return vitalsOf(characterCombatStats(hero).hp, hero.wound);
     }
     if (!userName || resolved !== userName) return null;
     const view = attributeViewFor(state, resolved, { protagonist: true, prefs: heroPrefs, archetype: HERO_BASE_ARCHETYPE });
@@ -1718,8 +1856,10 @@ export function replayCharacterState(snapshot, chat, options = {}) {
     const looseVitals = new Map();     // 没有档案的角色的受伤状态
     let lastParty = null;
     const userName = options.userName || '';
-    const heroId = userName ? resolveCharacterId(index, userName, userName) : null;
+    const attributeRows = snapshot.attributes || [];
+    const heroId = bindProtagonistAliases(index, userName, { chat, attributes: attributeRows });
     const heroStock = !!(heroId && options.heroInventory);
+    const looseHeroKey = (character) => (!heroId && index.heroAttrKey && index.heroAttrAliases?.has(character) ? index.heroAttrKey : character);
     const ordered = snapshot.entries.filter((entry) => !NON_REPLAY_TYPES.has(entry.type)).sort(compareEntries);
     for (const entry of ordered) {
         const reason = revoked.has(entry.id) ? 'revoked' : inactiveReason(entry, scanFloor);
@@ -1732,18 +1872,19 @@ export function replayCharacterState(snapshot, chat, options = {}) {
         }
         const characterId = canonicalCharacterId(index, entry.character);
         if (!FLOOR_ONLY_TYPES.has(entry.type)) {
-            const dedupKey = entryDedupKey(characterId ?? entry.character, entry);
+            const dedupKey = entryDedupKey(characterId ?? looseHeroKey(entry.character), entry);
             if (seenTags.has(dedupKey)) { pushDiagnostic(diagnostics, 'combat-entry-duplicate-tag', entry); continue; }
             seenTags.add(dedupKey);
         }
         if (!characterId) {
+            const key = looseHeroKey(entry.character);
             if (entry.type === 'exp') {
-                unassignedExp.set(entry.character, (unassignedExp.get(entry.character) || 0) + entry.payload.amount);
+                unassignedExp.set(key, (unassignedExp.get(key) || 0) + entry.payload.amount);
                 applied.push(entry.id);
             } else if (entry.type === 'hurt' || entry.type === 'heal') {
-                const loose = looseVitals.get(entry.character) || { wound: null };
+                const loose = looseVitals.get(key) || { wound: null };
                 handlers[entry.type](loose, entry.payload);
-                looseVitals.set(entry.character, loose);
+                looseVitals.set(key, loose);
                 applied.push(entry.id);
             } else {
                 pushDiagnostic(diagnostics, 'combat-character-missing', entry);
@@ -1769,8 +1910,7 @@ export function replayCharacterState(snapshot, chat, options = {}) {
             if (!lastParty.ids.includes(characterId)) lastParty.ids.push(characterId);
         }
     }
-    const attributeRows = snapshot.attributes || [];
-    const folded = foldAttributes(attributeRows, id => canonicalCharacterId(index, id), scanFloor, diagnostics);
+    const folded = foldAttributes(attributeRows, (id) => canonicalCharacterId(index, id) ?? looseHeroKey(id), scanFloor, diagnostics);
     const heroState = heroId ? states.get(heroId) : null;
     const attributeContext = { fold: folded.fold, heroLevel: heroState ? expProgress(heroState.exp).level : 1, table: snapshot.attributeTable || 'missing',
         sheetBases: snapshot.sheetBases, baseDrops: snapshot.baseDrops };
@@ -1809,7 +1949,9 @@ const anchorOf = (floor, messageId, directive) => ({ messageId, swipeId: swipeOf
 // 扫描时用到的主角信息：主角 ID、已生效的主角经验记录、各角色的关系档位时间线。
 function buildScanContext(snapshot, effective, index, options) {
     const userName = options.userName || '';
-    const heroId = userName ? resolveCharacterId(index, userName, userName) : null;
+    const heroId = effective?.ok && effective.attributes?.heroId
+        ? effective.attributes.heroId
+        : (index.heroId ?? (userName ? resolveCharacterId(index, userName, userName) : null));
     const appliedIds = new Set(effective.ok ? effective.applied : []);
     const heroExp = heroId && effective.ok
         ? snapshot.entries.filter((entry) => entry.type === 'exp' && appliedIds.has(entry.id) && canonicalCharacterId(index, entry.character) === heroId)
@@ -1838,7 +1980,9 @@ function heroLevelAt(context, index, pendingEntries, messageId) {
 // 处理 rel（关系档位）与 stat（剧情加点）标签，生成属性记录。已写过、无变化或不适用的直接跳过。
 function collectAttributeDirective(directive, anchor, messageId, scan) {
     const { index, userName, now, ctx } = scan;
-    const isHero = isProtagonistName(directive.character, userName) || (!!ctx.heroId && resolveCharacterId(index, directive.character, userName) === ctx.heroId);
+    const isHero = isProtagonistName(directive.character, userName)
+        || (!!ctx.heroId && resolveCharacterId(index, directive.character, userName) === ctx.heroId)
+        || (!ctx.heroId && index.heroAttrAliases?.has(nameKey(canonicalName(directive.character, userName))) === true);
     const key = characterKeyFor(index, directive.character, userName);
     if (directive.kind === 'stat') {
         if (!isHero) {
@@ -1965,6 +2109,43 @@ function buildInscribeEntry(effective, index, directive, anchor, userName, now, 
     return normalized.ok ? { ok: true, entry: normalized.value } : { ok: false, reason: 'combat-entry-invalid', errors: normalized.errors.slice(0, 5) };
 }
 
+// 剧情删卡/遗忘标签 [igs-combat:forget|角色|牌名|原因] -> forget 记录：
+// 卡组角色按牌名找可移除副本（排除专属牌与本轮已选副本；优先删未刻印、未升级、无成长的副本；删后不得少于 deckMin）；
+// 技能角色按技能名找技能（至少保留 1 个技能）。
+function buildForgetEntry(effective, index, directive, anchor, userName, now, taken) {
+    const key = characterKeyFor(index, directive.character, userName);
+    const character = effective?.ok ? effective.characters.get(canonicalCharacterId(index, key) ?? key) : null;
+    if (!character) return { ok: false, reason: 'combat-character-missing' };
+    const wanted = cardNameKey(directive.card);
+    if (character.kind === 'skill-character') {
+        const skills = (character.skills || []).filter((skill) => !taken.has(`skill:${character.id}:${skill.id}`));
+        if (skills.length <= 1) return { ok: false, reason: 'combat-forget-skill-min' };
+        const pick = skills.find((skill) => cardNameKey(skill.name) === wanted);
+        if (!pick) return { ok: false, reason: 'combat-forget-skill-missing' };
+        taken.add(`skill:${character.id}:${pick.id}`);
+        const normalized = normalizeLedgerEntry({
+            id: ledgerEntryId('forget', key, anchor), type: 'forget', character: key, anchor,
+            payload: { skillId: pick.id, ...(directive.reason ? { reason: directive.reason } : {}), source: 'story' }, createdAt: now,
+        });
+        return normalized.ok ? { ok: true, entry: normalized.value } : { ok: false, reason: 'combat-entry-invalid', errors: normalized.errors.slice(0, 5) };
+    }
+    if (character.kind !== 'deck-character') return { ok: false, reason: 'combat-forget-kind-mismatch' };
+    const activeEntries = (character.deckEntries || []).filter((e) => e.copyId && !taken.has(`copy:${character.id}:${e.copyId}`));
+    if (activeEntries.length <= COMBAT_RULES.deckMin) return { ok: false, reason: 'combat-forget-deck-min' };
+    const named = activeEntries.filter((e) => cardNameKey(character.catalog.get(e.cardId)?.name) === wanted);
+    if (!named.length) return { ok: false, reason: 'combat-forget-card-unknown' };
+    const eligible = named.filter((e) => character.catalog.get(e.cardId)?.rarity !== 'signature');
+    if (!eligible.length) return { ok: false, reason: 'combat-forget-signature' };
+    const weight = (e) => (e.inscription ? 4 : 0) + (e.upgraded ? 2 : 0) + (e.bonus ? 1 : 0);
+    const pick = [...eligible].sort((a, b) => weight(a) - weight(b))[0];
+    taken.add(`copy:${character.id}:${pick.copyId}`);
+    const normalized = normalizeLedgerEntry({
+        id: ledgerEntryId('forget', key, anchor), type: 'forget', character: key, anchor,
+        payload: { cardId: pick.cardId, copyId: pick.copyId, ...(directive.reason ? { reason: directive.reason } : {}), source: 'story' }, createdAt: now,
+    });
+    return normalized.ok ? { ok: true, entry: normalized.value } : { ok: false, reason: 'combat-entry-invalid', errors: normalized.errors.slice(0, 5) };
+}
+
 // 治疗量缩放：难度的 healScale 取整到 1–100。
 const healScalePercent = (healScale) => Math.min(100, Math.max(1, Math.round(100 * (Number(healScale) || 1))));
 // 传入空/非法的快照时统一的失败结果。
@@ -1978,6 +2159,7 @@ export function scanGrowthTags(snapshot, chat, options = {}) {
     const floors = Array.isArray(chat) ? chat : [];
     const userName = options.userName || '';
     const index = indexProfiles(snapshot.profiles, []);
+    bindProtagonistAliases(index, userName, { chat: floors, attributes: snapshot.attributes });
     const messageIds = Array.isArray(options.messageIds) ? options.messageIds : floors.map((_, at) => at);
     const now = Number.isInteger(options.now) ? options.now : 0;
     const healScale = healScalePercent(options.healScale);
@@ -1988,8 +2170,9 @@ export function scanGrowthTags(snapshot, chat, options = {}) {
     // 该标签位置是否已有一条未被撤销的同类记录
     const alreadyWritten = (kinds, character, anchor) => kinds.some((kind) => candidateEntryIds(index, kind, character, userName, anchor).some((id) => activeIds.has(id)));
     const attributes = [];
-    // 本次扫描已被刻印标签分走的副本（同楼多个标签不落到同一张）。
+    // 本次扫描已被刻印 / 遗忘标签分走的副本（同楼多个标签不落到同一张）。
     const inscribeTaken = new Set();
+    const forgetTaken = new Set();
     const knownAttr = (kind, character, anchor) => candidateEntryIds(index, kind, character, userName, anchor).some((id) => snapshot.attributeIds?.has(id) === true);
     const effective = options.effectiveState ?? computeEffectiveState(snapshot, floors, { sourceFilter: options.sourceFilter, userName });
     const scan = { index, userName, now, ctx: buildScanContext(snapshot, effective, index, options), knownAttr, attributes, entries, diagnostics };
@@ -2064,6 +2247,12 @@ export function scanGrowthTags(snapshot, chat, options = {}) {
                 const built = buildInscribeEntry(effective, index, directive, anchor, userName, now, inscribeTaken);
                 if (built.ok) entries.push(built.entry);
                 else diagnostics.push({ code: built.reason, messageId, character: directive.character, card: directive.card });
+            } else if (directive.kind === 'forget') {
+                if (report) { diagnostics.push({ code: 'combat-forget-tag-in-report', messageId, character: directive.character }); continue; }
+                if (alreadyWritten(['forget'], directive.character, anchor)) continue;
+                const built = buildForgetEntry(effective, index, directive, anchor, userName, now, forgetTaken);
+                if (built.ok) entries.push(built.entry);
+                else diagnostics.push({ code: built.reason, messageId, character: directive.character, card: directive.card });
             } else if (GENERATION_KINDS.has(directive.kind)) {
                 if (alreadyWritten(directive.kind === 'upgrade' ? ['upgrade', 'learn'] : [directive.kind], directive.character, anchor)) continue;
                 queueGeneration(directive, anchor);
@@ -2111,6 +2300,7 @@ export function scanLifeTags(snapshot, chat, options = {}) {
     const userName = options.userName || '';
     if (!userName) return { ok: false, reason: 'combat-user-missing' };
     const index = indexProfiles(snapshot.profiles, []);
+    bindProtagonistAliases(index, userName, { chat: floors, attributes: snapshot.attributes });
     const messageIds = Array.isArray(options.messageIds) ? options.messageIds : floors.map((_, at) => at);
     const now = Number.isInteger(options.now) ? options.now : 0;
     const healScale = healScalePercent(options.healScale);
@@ -2349,7 +2539,7 @@ export function buildSellEntry(snapshot, chat, effective, target, now = 0) {
 const PANEL_ACTION_TAGS = Object.freeze({
     rebuild: REBUILD_TAG_HASH, respec: RESPEC_TAG_HASH, ascend: ASCEND_TAG_HASH, trait: TRAIT_TAG_HASH, 'trait-pick': TRAIT_TAG_HASH, 'trait-slot': TRAIT_TAG_HASH,
     'relic-inscribe': TRAIT_TAG_HASH,
-    'card-draw': PANEL_TAG_HASH, 'card-flip': PANEL_TAG_HASH, 'card-pick': PANEL_TAG_HASH, 'card-upgrade': PANEL_TAG_HASH,
+    'card-draw': PANEL_TAG_HASH, 'card-flip': PANEL_TAG_HASH, 'card-pick': PANEL_TAG_HASH, 'card-upgrade': PANEL_TAG_HASH, forget: PANEL_TAG_HASH,
 });
 
 // 主角面板操作（改建卡组、转职、晋升、抽特质、选特质、解锁特质槽）。只有主角的卡组角色能做，点数要够。
@@ -2382,15 +2572,17 @@ export function floorSignature(floors) {
     const pointsIds = new Array(floors.length);
     const swipes = new Array(floors.length);
     const kinds = new Array(floors.length); // 0 非对象楼，1 AI 楼，2 用户楼
+    const userNames = new Array(floors.length);
     for (let at = 0; at < floors.length; at += 1) {
         const floor = floors[at];
-        if (!isObject(floor)) { texts[at] = ''; swipes[at] = 0; kinds[at] = 0; continue; }
+        if (!isObject(floor)) { texts[at] = ''; swipes[at] = 0; kinds[at] = 0; userNames[at] = ''; continue; }
         texts[at] = messageText(floor);
         pointsIds[at] = floor.extra?.[POINTS_FLOOR_KEY] || '';
         swipes[at] = swipeOf(floor);
         kinds[at] = floor.is_system === true ? 3 : floor.is_user === true ? 2 : 1;
+        userNames[at] = floor.is_user === true ? String(floor.name || '') : '';
     }
-    return { texts, swipes, kinds, pointsIds };
+    return { texts, swipes, kinds, pointsIds, userNames };
 }
 
 export function sameSignature(a, b) {
@@ -2398,6 +2590,7 @@ export function sameSignature(a, b) {
     for (let at = 0; at < a.texts.length; at += 1) {
         if (a.kinds[at] !== b.kinds[at] || a.swipes[at] !== b.swipes[at] || a.texts[at] !== b.texts[at]) return false;
         if (a.pointsIds[at] !== b.pointsIds[at]) return false;
+        if ((a.userNames?.[at] || '') !== (b.userNames?.[at] || '')) return false;
     }
     return true;
 }
@@ -2956,7 +3149,9 @@ export function createCombatLedger({ tables, attributeStore, sharedPoints = null
         if (expectedRevision !== undefined && view?.revision !== expectedRevision) return { ok: false, reason: 'stats-attribute-conflict' };
         const edit = manual && replace === true && Boolean(view?.initialized);
         if (!edit && view?.initialized) return { ok: true, unchanged: true };
-        const key = characterKeyFor(indexProfiles(snapshot.profiles, []), characterName, user);
+        const index = indexProfiles(snapshot.profiles, []);
+        bindProtagonistAliases(index, user, { chat: getChat(), attributes: snapshot.attributes });
+        const key = characterKeyFor(index, characterName, user);
         const at = Math.max(now(), (state.attributes.fold.get(key)?.initTime ?? -1) + 1);
         const record = edit
             ? { id: `${ledgerEntryId('init', key)}|edit|${at}`, type: 'init', character: key, anchor: null, payload: parsed.value, createdAt: at, change: INIT_EDIT_CHANGE }
@@ -3144,13 +3339,16 @@ export function createCombatLedger({ tables, attributeStore, sharedPoints = null
         drawId, choices, cost: free === undefined ? CARD_DRAW_COST : 0, ...(free === undefined ? {} : { free }),
     }, writeOptions);
     const upgradeCard = (characterId, { level, copyId, cardId } = {}) => heroPanelAction(characterId, 'card-upgrade', { level, copyId, cardId });
+    const forgetLearnedCard = (characterId, { copyId, cardId, reason } = {}, writeOptions) => heroPanelAction(characterId, 'forget', {
+        copyId, cardId, source: 'panel', ...(reason ? { reason } : {}),
+    }, writeOptions);
     const flipCard = (characterId, drawId, position) => heroPanelAction(characterId, 'card-flip', { drawId, position });
     const pickCard = (characterId, drawId, pick) => heroPanelAction(characterId, 'card-pick', { drawId, pick, ...(COMBAT_RULES.version >= 6 && pick !== 'skip' ? { added: true } : {}) });
 
     return {
         read, readOfferCommit, effectiveState, externalPoints, append, appendAttributes, scan, scanLife, saveDeck, setGear, grantInitialGear, allocate, writeInit,
         recoverAttributes: options => attributeStore?.recover(options) ?? { ok: false, reason: 'stats-attribute-recovery-unavailable' },
-        sellKeepsake, sellGear, useItem, rebuildDeck, respecClass, ascendClass, drawTrait, pickTrait, unlockTraitSlot, inscribeRelic, drawCard, flipCard, pickCard, upgradeCard,
+        sellKeepsake, sellGear, useItem, rebuildDeck, respecClass, ascendClass, drawTrait, pickTrait, unlockTraitSlot, inscribeRelic, drawCard, flipCard, pickCard, upgradeCard, forgetLearnedCard,
         stats: readStats, withPointsLock: queueAction,
     };
 }
